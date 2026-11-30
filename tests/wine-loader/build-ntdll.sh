@@ -77,6 +77,19 @@ for f in "$wine"/dlls/ntdll/unix/*.c; do
         rm -f "$src/virtual_ios_maccatalyst.c"
         continue
     fi
+    if [ "$sdk_name" = maccatalyst ] && [ "$name" = loader ]; then
+        # Wine's files (aarch64-windows, i386-windows, nls) sit next to the executable in an
+        # iPad app, but in Contents/Resources of a Mac app, whose executable is in
+        # Contents/MacOS: init_paths takes the directory of the executable.
+        perl -0pe 's{(p = strrchr\( exe_path, \x27/\x27 \);\s*if \(p\) \*p = 0;)}{$1
+    if ((p = strrchr( exe_path, \x27/\x27 )) && !strcmp( p, "/MacOS" ) && p - exe_path >= 9 &&
+        !strncmp( p - 9, "/Contents", 9 ) && p - exe_path + sizeof("/Resources") <= sizeof(exe_path))
+        strcpy( p, "/Resources" );} or die "no init_paths in loader_ios.c\n"' \
+            "$f" >"$src/loader_ios_maccatalyst.c"
+        compile "$src/loader_ios_maccatalyst.c" "$name" $catalyst_flags
+        rm -f "$src/loader_ios_maccatalyst.c"
+        continue
+    fi
     # shellcheck disable=SC2086 # $catalyst_flags is a list
     compile "$f" "$name" $catalyst_flags
 done
