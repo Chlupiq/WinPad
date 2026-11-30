@@ -29,8 +29,20 @@ for f in aarch64-windows/ntdll.dll.dylib aarch64-windows/xtajit.dll.dylib i386-w
     test -f "$res/$f" || { echo "the Mac app lacks Contents/Resources/$f" >&2; exit 1; }
 done
 test ! -e "$mac_app/Contents/PlugIns/WinPadJITHelper.appex" || { echo "the Mac app carries the iPad's JIT helper" >&2; exit 1; }
+# Xcode applies WinPadMac.entitlements when it signs with a team (the user's build). Ad hoc,
+# as here, it may leave them out ("Disabling hardened runtime with ad-hoc codesigning"):
+# then the app is signed again here, ad hoc with them, as the user's Mac signature would.
+if ! codesign -d --entitlements - "$mac_app" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit'; then
+    echo "::warning::Xcode's ad hoc signature of the Mac app has no WinPadMac.entitlements; signing it again here"
+    echo "--- Xcode's signature:"; codesign -d --entitlements - "$mac_app" 2>&1 | head -40
+    echo "--- Xcode's signing step:"; grep -n -A3 'CodeSign .*WinPadWine.app\|ProcessProductPackaging.*entitlements' \
+        "$out/xcodebuild-maccatalyst.log" | head -30
+    codesign --force --sign - --options runtime --timestamp=none \
+        --entitlements "$proj/WinPadMac.entitlements" "$mac_app"
+fi
 codesign -d --entitlements - "$mac_app" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit' ||
     { echo "the Mac app is not signed with WinPadMac.entitlements" >&2; exit 1; }
+codesign --verify --deep --strict "$mac_app" || { echo "the Mac app's signature does not verify" >&2; exit 1; }
 mac_docs="$HOME/Library/Containers/$bundle/Data/Documents"
 # run_mac NAME [ARGS...]: runs the Mac app with ARGS until the program in it has ended.
 run_mac() {
