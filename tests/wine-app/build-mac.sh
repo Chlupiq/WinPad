@@ -56,7 +56,14 @@ run_mac() {
         kill -0 $pid 2>/dev/null || break
         sleep 1
     done
+    if kill -0 $pid 2>/dev/null && ! grep -q '== finished' "$mac_docs/wine.log" 2>/dev/null; then
+        echo "::warning::the Mac app ($name) has not finished in 240 s; its threads:"
+        sample $pid 3 -mayDie 2>/dev/null | grep -E 'Thread_|^ {4,12}[+!:|]' | head -120 || true
+    fi
+    # Wine handles SIGTERM itself; a hung app needs SIGKILL.
     kill $pid 2>/dev/null || true
+    sleep 2
+    kill -9 $pid 2>/dev/null || true
     wait $pid 2>/dev/null || true
     cp "$mac_docs/wine.log" "$out/wine-mac-$name.log" 2>/dev/null || true
     echo "--- the Mac app's log, $name ---"
