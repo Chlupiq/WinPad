@@ -282,6 +282,10 @@ if [ -n "$have" ]; then
     clang -target i686-windows -O2 -nostdlib -fno-builtin -ffreestanding \
         -Wl,-entry:start -Wl,-subsystem:console \
         "$here/imports.c" $libs "$kernel32" -o "$out/imports.exe" -fuse-ld=lld
+    # One second of a tone through winmm's waveOut (the app's sound check).
+    clang -target i686-windows -O2 -nostdlib -fno-builtin -ffreestanding \
+        -Wl,-entry:start -Wl,-subsystem:console \
+        "$here/tone.c" "$(implib winmm)" "$kernel32" -o "$out/tone.exe" -fuse-ld=lld
     # A game names some DLLs in capitals (USER32.dll, DINPUT8.dll) and the files
     # are lowercase, so the loader has to find them without regard to case. The
     # import table names are rewritten in place, same length.

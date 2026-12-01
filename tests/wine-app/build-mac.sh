@@ -75,6 +75,20 @@ for expect in 'Hello from x86' 'Mac Catalyst: the program runs with FEX' 'wineho
     grep -qF "$expect" "$mac_docs/wine.log" || { echo "missing in the Mac app's log (hello): $expect" >&2; exit 1; }
 done
 echo "The x86 program ran in Wine in the Mac app (Mac Catalyst) with FEX's JIT"
+# Sound: one second of a tone through winmm (tests/wine-i386/tone.c). Its buffer is played
+# also without an output device (Madeira's driver then keeps time by the clock); whether
+# the Mac's output unit took it is in the [ios_audio] lines.
+if [ -f "$res/i386-windows/tone.exe" ]; then
+    run_mac tone -program tone
+    grep -qF 'tone: played' "$mac_docs/wine.log" || { echo "the tone was not played in the Mac app" >&2; exit 1; }
+    grep -F '[ios_audio]' "$mac_docs/wine.log" | head -20 || true
+    if grep -qF 'Mac: the default output device' "$mac_docs/wine.log" &&
+        grep -qF 'ENDPOINT ready' "$mac_docs/wine.log" && ! grep -q 'null-mode' "$mac_docs/wine.log"; then
+        echo "The tone went to the Mac's default output device"
+    else
+        echo "::warning::the tone did not reach a Mac output device on this CI Mac (see the [ios_audio] lines)"
+    fi
+fi
 if [ -n "$d3d9" ]; then
     run_mac d3d11 -program d3d11-triangle
     if grep -qF '[clock]' "$mac_docs/wine.log" && ! grep -q '\[clock\] [0-9]* s, 0 frames' "$mac_docs/wine.log"; then

@@ -59,7 +59,19 @@ compile() {  # SOURCE NAME [FLAGS...]
     fi
 }
 
-compile "$src/audio_null_ios.c" audio_null_ios
+if [ "$sdk_name" = maccatalyst ]; then
+    # Sound: a Mac app's output unit is the default output device ('def ', which the iOS
+    # headers of Mac Catalyst do not name), not the iPad's RemoteIO; RemoteIO stays the
+    # fallback.
+    perl -0pe 's{desc\.componentSubType = kAudioUnitSubType_RemoteIO;(\s*desc\.componentManufacturer = kAudioUnitManufacturer_Apple;\s*comp = AudioComponentFindNext\(NULL, &desc\);)}{desc.componentSubType = 0x64656620 /* kAudioUnitSubType_DefaultOutput */;$1
+    if (comp) fprintf(stderr, "[ios_audio] Mac: the default output device\\n");
+    else { desc.componentSubType = kAudioUnitSubType_RemoteIO; comp = AudioComponentFindNext(NULL, &desc); }} or die "no RemoteIO unit in audio_null_ios.c\n"' \
+        "$src/audio_null_ios.c" >"$src/audio_null_ios_maccatalyst.c"
+    compile "$src/audio_null_ios_maccatalyst.c" audio_null_ios
+    rm -f "$src/audio_null_ios_maccatalyst.c"
+else
+    compile "$src/audio_null_ios.c" audio_null_ios
+fi
 compile "$madeira/build/madsync/madsync.c" madsync
 for f in "$wine"/dlls/ntdll/unix/*.c; do
     name=$(basename "$f" .c)
