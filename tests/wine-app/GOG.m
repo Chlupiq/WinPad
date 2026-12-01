@@ -161,7 +161,24 @@ static NSDictionary* KeychainQuery(void) {
   return @{(id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : @"WinPad GOG", (id)kSecAttrAccount : @"tokens"};
 }
 
+#if TARGET_OS_MACCATALYST
+// The Mac app keeps the tokens in a file of its own sandbox container, readable by it and the
+// user only: Mac Catalyst's keychain is the data protection one, which needs a provisioning
+// profile's keychain group that an app signed to run locally lacks (errSecMissingEntitlement),
+// and the login keychain asks for the Mac's password again after every rebuild.
+static NSString* TokenFile(void) {
+  NSString* dir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  return [dir stringByAppendingPathComponent:@"gog-tokens.json"];
+}
+#endif
+
 static NSDictionary* LoadTokens(void) {
+#if TARGET_OS_MACCATALYST
+  NSData* file = [NSData dataWithContentsOfFile:TokenFile()];
+  id saved = file ? [NSJSONSerialization JSONObjectWithData:file options:0 error:nil] : nil;
+  return [saved isKindOfClass:NSDictionary.class] && Str(saved[@"access_token"]).length ? saved : nil;
+#endif
   NSMutableDictionary* q = [KeychainQuery() mutableCopy];
   q[(id)kSecReturnData] = @YES;
   q[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
@@ -177,6 +194,19 @@ static NSDictionary* LoadTokens(void) {
 }
 
 static BOOL SaveTokens(NSDictionary* tokens) {
+#if TARGET_OS_MACCATALYST
+  NSString* path = TokenFile();
+  if (!tokens) return [NSFileManager.defaultManager removeItemAtPath:path error:nil] || ![NSFileManager.defaultManager fileExistsAtPath:path];
+  NSData* json = [NSJSONSerialization dataWithJSONObject:tokens options:0 error:nil];
+  NSError* error = nil;
+  if (json && [json writeToFile:path options:NSDataWritingAtomic error:&error]) {
+    [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions : @0600} ofItemAtPath:path error:nil];
+    TokenStore = @"the app's container (Mac)";
+    return YES;
+  }
+  NSLog(@"WinPad GOG: saving the tokens failed: %@", error.localizedDescription);
+  return NO;
+#endif
   SecItemDelete((__bridge CFDictionaryRef)KeychainQuery());
 #if TARGET_OS_SIMULATOR
   [NSUserDefaults.standardUserDefaults removeObjectForKey:@"gogTokensSimulator"];
@@ -233,7 +263,7 @@ static void RequestTokens(NSString* query, void (^done)(NSString* token, NSStrin
         @"user_id" : Str(j[@"user_id"]) ?: @"",
         @"expires" : @(NSDate.date.timeIntervalSince1970 + (expires_in > 0 ? expires_in : 3600)),
       };
-      if (!SaveTokens(tokens)) why = @"Přihlášení se nepodařilo uložit do klíčenky.";
+      if (!SaveTokens(tokens)) why = (TARGET_OS_MACCATALYST ? @"Přihlášení se nepodařilo uložit." : @"Přihlášení se nepodařilo uložit do klíčenky.");
     } else if (!why) {
       why = @"GOG nevrátil přihlašovací token.";
     }
