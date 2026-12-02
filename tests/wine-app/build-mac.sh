@@ -92,11 +92,16 @@ for line in open(path, encoding="utf-8").read().split("\n"):
         out.append(line)
 text = "\n".join(out)
 assert "BCDE0395" not in text.upper(), "the enumerator is still in " + path
+# A game's own key under Software\Wow6432Node, as the library writes NFSU2's: from then on a
+# 32-bit program's classes go through the Software\Wow6432Node\Classes link.
+text = text.rstrip("\n") + "\n\n[Software\\\\Wow6432Node\\\\WinPad Test] 1729468800\n\"Game\"=dword:00000001\n"
 open(path, "w", encoding="utf-8").write(text)
 PY
     run_mac tone -program tone
     grep -qF "the prefix's registry lacked" "$mac_docs/wine.log" ||
         { echo "the Mac app did not give the prefix's registry its COM classes back" >&2; exit 1; }
+    ! grep -q "not registered" "$mac_docs/wine.log" ||
+        { grep "not registered" "$mac_docs/wine.log" >&2; echo "a COM class was not found in the Mac app" >&2; exit 1; }
     grep -qF 'tone: played' "$mac_docs/wine.log" || { echo "the tone was not played in the Mac app" >&2; exit 1; }
     grep -F '[ios_audio]' "$mac_docs/wine.log" | head -20 || true
     if grep -qF 'Mac: the default output device' "$mac_docs/wine.log" &&
