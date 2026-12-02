@@ -1393,9 +1393,39 @@ static CFTimeInterval fps_shown;
   [top presentViewController:ask animated:YES completion:nil];
 }
 
+// The keyboard reaches the program through GameController (HardwareKeyboard). UIKit gets
+// the same keys too: one that no responder takes, a Mac answers with its alert sound, on
+// every key the game is played with. The program's screen takes them all and does nothing.
+- (BOOL)canBecomeFirstResponder {
+  return YES;
+}
+
+static BOOL AllKeys(NSSet<UIPress*>* presses) {
+  for (UIPress* press in presses)
+    if (!press.key) return NO;
+  return presses.count > 0;
+}
+
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesBegan:presses withEvent:event];
+}
+
+- (void)pressesChanged:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesChanged:presses withEvent:event];
+}
+
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesEnded:presses withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesCancelled:presses withEvent:event];
+}
+
 // The touch controller goes on the window, so the controllers start once it shows.
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
+  [self becomeFirstResponder];
   static BOOL started;
   if (started || !([self.program isEqualToString:@"game"] || gamepad_test)) return;
   started = YES;
