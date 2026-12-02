@@ -565,7 +565,9 @@ static BOOL MacFullScreen(void) {
   for (id window in windows) {
     if (![window respondsToSelector:toggle] || ![window respondsToSelector:sel_registerName("styleMask")]) continue;
     const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(window, sel_registerName("styleMask"));
-    const BOOL visible = ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isVisible"));
+    const BOOL visible = ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isVisible")) &&
+                         ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) &&
+                         !((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("inLiveResize"));
     // NSWindowStyleMaskResizable (the app's own window, not an alert's), NSWindowStyleMaskFullScreen.
     if (!visible || !(mask & (1 << 3))) continue;
     if (!(mask & (1 << 14))) ((void (*)(id, SEL, id))objc_msgSend)(window, toggle, nil);
@@ -574,9 +576,11 @@ static BOOL MacFullScreen(void) {
   return NO;
 }
 
-static void MacFullScreenSoon(int tries) {
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-    if (!MacFullScreen() && tries > 1) MacFullScreenSoon(tries - 1);
+// Only once the window has opened and is the key window: toggled while it still opens,
+// UIKit's scene ends with "Unbalanced state change freezing/thawing!".
+static void MacFullScreenSoon(int tries, int64_t delay_ms) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    if (!MacFullScreen() && tries > 1) MacFullScreenSoon(tries - 1, 300);
   });
 }
 
@@ -1933,9 +1937,16 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
 @end
 
 @implementation WineSceneDelegate
+// A Mac: full screen a second after the window first became active (MacFullScreenSoon).
+- (void)sceneDidBecomeActive:(UIScene*)scene {
+  static BOOL asked;
+  if (asked) return;
+  asked = YES;
+  MacFullScreenSoon(10, 1000);
+}
+
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
-  MacFullScreenSoon(10);
   if (![ProgramName() isEqualToString:@"library"]) {
     self.window.rootViewController = [WineViewController new];
     [self.window makeKeyAndVisible];
