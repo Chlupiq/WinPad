@@ -1758,8 +1758,10 @@ static CFTimeInterval fps_shown;
   [[NSJSONSerialization dataWithJSONObject:saved options:0 error:nil] writeToFile:HandoffNext() atomically:YES];
   UIAlertController* tell = [UIAlertController
       alertControllerWithTitle:[NSString stringWithFormat:@"Spustit %@", [next[@"exe"] lastPathComponent]]
-                       message:@"Program spouští hru jako další program, a to WinPad neumí současně. Aplikace se "
-                               @"zavře; až ji znovu otevřeš, spustí se rovnou hra."
+                       message:OnMac() ? @"Program spouští hru jako další program, a to WinPad neumí současně. "
+                                         @"Aplikace se zavře a znovu otevře rovnou se hrou."
+                                       : @"Program spouští hru jako další program, a to WinPad neumí současně. Aplikace se "
+                                         @"zavře; až ji znovu otevřeš, spustí se rovnou hra."
                 preferredStyle:UIAlertControllerStyleAlert];
   [tell addAction:[UIAlertAction actionWithTitle:@"Zavřít a spustit hru"
                                            style:UIAlertActionStyleDefault
@@ -1768,6 +1770,13 @@ static CFTimeInterval fps_shown;
                                            printf("WinPad Wine: closing for the handed-over program\n%s, exit 0\n",
                                                   FinishedMarker.UTF8String);
                                            fflush(stdout);
+                                           // A Mac opens the app again, which starts the game.
+                                           if (OnMac()) {
+                                             MacRelaunch(^{
+                                               exit(0);
+                                             });
+                                             return;
+                                           }
                                            UIApplication* app = UIApplication.sharedApplication;
                                            const SEL suspend = NSSelectorFromString(@"suspend");
                                            if ([app respondsToSelector:suspend]) ((void (*)(id, SEL))objc_msgSend)(app, suspend);
