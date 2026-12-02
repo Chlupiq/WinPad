@@ -560,7 +560,11 @@ static id Send(id target, const char* selector) {
 static BOOL MacFullScreen(void) {
   id setting = [NSUserDefaults.standardUserDefaults objectForKey:@"macFullScreen"];
   if (!OnMac() || (setting && ![setting boolValue])) return YES;
-  NSArray* windows = Send(Send((id)NSClassFromString(@"NSApplication"), "sharedApplication"), "windows");
+  id app = Send((id)NSClassFromString(@"NSApplication"), "sharedApplication");
+  // Only while the app is the active one (under Xcode it may still be Xcode): AppKit then starts
+  // the transition without UIKit's freeze, and its end thaws what was never frozen.
+  if (!app || !((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("isActive"))) return NO;
+  NSArray* windows = Send(app, "windows");
   const SEL toggle = sel_registerName("toggleFullScreen:");
   for (id window in windows) {
     if (![window respondsToSelector:toggle] || ![window respondsToSelector:sel_registerName("styleMask")]) continue;
@@ -578,9 +582,15 @@ static BOOL MacFullScreen(void) {
 
 // Only once the window has opened and is the key window: toggled while it still opens,
 // UIKit's scene ends with "Unbalanced state change freezing/thawing!".
+static BOOL mac_full_done, mac_full_pending;
+
 static void MacFullScreenSoon(int tries, int64_t delay_ms) {
+  if (mac_full_done || mac_full_pending) return;
+  mac_full_pending = YES;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-    if (!MacFullScreen() && tries > 1) MacFullScreenSoon(tries - 1, 300);
+    mac_full_pending = NO;
+    if (MacFullScreen()) mac_full_done = YES;
+    else if (tries > 1) MacFullScreenSoon(tries - 1, 500);
   });
 }
 
@@ -1939,9 +1949,17 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
 @implementation WineSceneDelegate
 // A Mac: full screen a second after the window first became active (MacFullScreenSoon).
 - (void)sceneDidBecomeActive:(UIScene*)scene {
-  static BOOL asked;
-  if (asked) return;
-  asked = YES;
+  // Started from Xcode or in the background, the app becomes the active one only later: then.
+  static BOOL observing;
+  if (!observing && OnMac()) {
+    observing = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:@"NSApplicationDidBecomeActiveNotification"
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification* note) {
+                                                  MacFullScreenSoon(10, 500);
+                                                }];
+  }
   MacFullScreenSoon(10, 1000);
 }
 
