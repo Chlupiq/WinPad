@@ -206,6 +206,10 @@ jobs:
         run: |
           PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
           sh tests/wine-loader/build-win32u.sh "$RUNNER_TEMP/wine-loader" maccatalyst
+      # OpenGL for the Mac app: opengl32's unix side and WinPad's EGL on macOS's own OpenGL
+      # (tests/opengl/winpad_egl_cgl.m; Mac Catalyst has no OpenGL ES, so no gl4es).
+      - name: OpenGL's unix side for the Mac app
+        run: sh tests/opengl/build.sh "$RUNNER_TEMP/wine-loader" maccatalyst
       - name: FEX's WoW64 module built from source (fex-wow64 job)
         uses: actions/download-artifact@v4
         with:
@@ -246,6 +250,7 @@ jobs:
             ${{ runner.temp }}/wine-loader/win32u-maccatalyst/libwin32u_unix.a
             ${{ runner.temp }}/wine-loader/modules-maccatalyst/aarch64-windows
             ${{ runner.temp }}/wine-loader/dxmt-maccatalyst/libdxmt_combined.a
+            ${{ runner.temp }}/wine-loader/opengl-maccatalyst/libwinpad_opengl.a
           if-no-files-found: error
 
   wine-loader:

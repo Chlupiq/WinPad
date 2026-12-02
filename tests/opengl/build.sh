@@ -11,12 +11,14 @@
 #     OpenGL 1.x/2.x into OpenGL ES 2 calls, as a static library with no
 #     loader of its own (NOEGL, NOX11);
 #   - winpad_egl.m and gl4es-glue.c: the EGL win32u (patches/wine/0004) draws
-#     through, on EAGL and Apple's OpenGL ES.
+#     through, on EAGL and Apple's OpenGL ES. The Mac app (SDK maccatalyst) has
+#     no OpenGL ES: winpad_egl_cgl.m instead, on macOS's own OpenGL (CGL), and
+#     no gl4es.
 #
 # The i386 opengl32.dll (the PE side) comes from tests/wine-i386/build.sh, the
 # window side of win32u from tests/wine-loader/build-win32u.sh with the patch.
 #
-# Usage: build.sh WORK_DIR SDK   (SDK: iphoneos or iphonesimulator)
+# Usage: build.sh WORK_DIR SDK   (SDK: iphoneos, iphonesimulator or maccatalyst)
 # WORK_DIR must hold the Wine tree tests/wine-loader/build.sh fetched and
 # configured, with its generated headers (build-win32u.sh makes them).
 set -eu
@@ -31,14 +33,14 @@ out="$work/opengl-$sdk_name"
 GL4ES_REPO=https://github.com/ptitSeb/gl4es.git
 GL4ES_COMMIT=8b1a3da5d2331d0f88b70be25963182d46eed857
 
-case $sdk_name in
-    iphoneos) target=arm64-apple-ios17.0 ;;
-    iphonesimulator) target=arm64-apple-ios17.0-simulator ;;
-    *) echo "unknown SDK $sdk_name" >&2; exit 2 ;;
-esac
-sdk=$(xcrun --sdk "$sdk_name" --show-sdk-path)
-cc="xcrun -sdk $sdk_name clang -target $target -isysroot $sdk"
-test -d "$sdk/System/Library/Frameworks/OpenGLES.framework" ||
+. "$root/tests/wine-loader/sdk.sh"
+# shellcheck disable=SC2086 # sdk_flags is a list
+cc="xcrun -sdk $xcsdk clang -target $target -isysroot $sdk $sdk_flags"
+# The Mac app (Mac Catalyst) has no OpenGL ES but macOS's own OpenGL: no gl4es there, and
+# winpad_egl_cgl.m in place of winpad_egl.m.
+mac=
+[ "$sdk_name" != maccatalyst ] || mac=1
+[ -n "$mac" ] || test -d "$sdk/System/Library/Frameworks/OpenGLES.framework" ||
     { echo "the $sdk_name SDK has no OpenGLES.framework" >&2; exit 1; }
 
 rm -rf "$out"
@@ -56,6 +58,9 @@ compile() {  # SOURCE NAME FLAGS...
     fi
 }
 
+if [ -n "$mac" ]; then
+    compile "$here/winpad_egl_cgl.m" winpad_egl -fvisibility=hidden -Wall -Wno-unused-function
+else
 # gl4es, the sources its CMake build takes for a static library outside Linux.
 g="$work/gl4es"
 if [ "$(git -C "$g" rev-parse HEAD 2>/dev/null || true)" != "$GL4ES_COMMIT" ]; then
@@ -80,6 +85,7 @@ echo "gl4es: $n files"
 compile "$here/gl4es-glue.c" gl4es-glue $gl4es_flags
 compile "$here/winpad_egl.m" winpad_egl -fno-objc-arc -fvisibility=hidden -Wall -Wno-unused-function
 cp "$g/LICENSE" "$out/gl4es-LICENSE"
+fi
 
 # The unix side of opengl32, from a copy: the 32-bit thunks with guest pointers
 # made host pointers, and the few that unix_wgl.c handles itself. get_teb64:

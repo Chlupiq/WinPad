@@ -46,7 +46,8 @@ mkdir -p "$proj"
 d3d9=
 [ -f "$work/dxmt-iphoneos/libdxmt_combined.a" ] && [ -f "$work/dxmt-iphonesimulator/libdxmt_combined.a" ] &&
     [ -f "$work/i386-windows/d3d9-cube.exe" ] && d3d9=1
-# OpenGL (tests/opengl/build.sh): opengl32's unix side, gl4es and WinPad's EGL.
+# OpenGL (tests/opengl/build.sh): opengl32's unix side, gl4es and WinPad's EGL (on the Mac:
+# macOS's OpenGL, no gl4es).
 opengl=
 [ -f "$work/opengl-iphoneos/libwinpad_opengl.a" ] && [ -f "$work/opengl-iphonesimulator/libwinpad_opengl.a" ] && opengl=1
 # The Mac app (Mac Catalyst) too, when Wine's unix side, its modules and (with D3D9) DXMT were
@@ -84,9 +85,9 @@ for sdk in $sdks; do
     if [ -n "$opengl" ] && [ -f "$work/opengl-$sdk/libwinpad_opengl.a" ]; then
         cp "$work/opengl-$sdk/libwinpad_opengl.a" "$proj/lib/$dir/"
     elif [ -n "$opengl" ]; then
-        # No OpenGL ES on the Mac (Mac Catalyst has no OpenGLES.framework): an empty archive
-        # keeps one list of libraries for all platforms; the host there leaves opengl32's
-        # unix side undefined (weak-flags), so a GL program finds no driver.
+        # The Mac's OpenGL (macOS's own, tests/opengl/winpad_egl_cgl.m) was not built: an
+        # empty archive keeps one list of libraries for all platforms; the host there leaves
+        # opengl32's unix side undefined (weak-flags), so a GL program finds no driver.
         stub="$out/no-opengl-$sdk"
         echo 'static int winpad_no_opengl;' > "$stub.c"
         # (sdk.sh sets sdk to the SDK's path: in a subshell, so the loop's sdk stays.)
