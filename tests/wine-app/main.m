@@ -23,7 +23,8 @@
 // (tests/wine-i386/d3d9-cube.c, the "WinPadWine D3D9" scheme), a 32-bit
 // Direct3D 9 program drawing through DXMT and Metal (d3d11-triangle and
 // d3d10-triangle, tests/wine-i386/d3d11-triangle.c, the same through
-// Direct3D 11 and 10: schemes "WinPadWine D3D11" and "WinPadWine D3D10"), and game (the
+// Direct3D 11 and 10: schemes "WinPadWine D3D11" and "WinPadWine D3D10";
+// gl-triangle, tests/wine-i386/gl-triangle.c, through OpenGL: "WinPadWine OpenGL"), and game (the
 // "WinPadWine Game" scheme): a game the user copied into Documents, the
 // "game" setting naming its program there (NFSU2/SPEED2.EXE by default).
 // The game starts in its own folder (winehost.c) and runs until it ends or
@@ -46,6 +47,7 @@
 // Documents/fexcache/<game folder>/codemap/new (the test programs:
 // Documents/fexcache/codemap/new), so a later image can have it. If the run
 // stops the app, the next launch shows the log of that run.
+#include <os/proc.h>
 #import <objc/message.h>
 #import <AVFoundation/AVFoundation.h>
 #import <GameController/GameController.h>
@@ -54,14 +56,24 @@
 
 #import "Library.h"
 #import "WinPadJIT.h"
+#import "WinPadAuto.h"
+#include "WiniosGamepad.h"  // Madeira's controller bridge to Wine (link-host.sh links it)
+#include "JITPool.h"
 #import "WinPadRedist.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <errno.h>
 
 int winehost_main(int argc, char* argv[]);
 void winehost_post_key(unsigned short vk, int down);
@@ -71,6 +83,10 @@ static NSString* const FinishedMarker = @"== finished";
 
 // When the app started (main), for the log's [clock] lines.
 static CFAbsoluteTime app_started;
+
+// The frames of programs that draw with GDI (a DirectDraw game through wined3d's GDI
+// renderer), for the run record (WinPadRunProgress) next to Metal's.
+static volatile long gdi_frames;
 
 // Writes a [clock] line to the log every second from now on: the seconds since
 // the app started and how many frames the program has drawn, so a log says how
@@ -83,7 +99,11 @@ static void StartLogClock(void) {
   dispatch_source_set_event_handler(timer, ^{
     // Looked up each time, as the status line does: the host may not be loaded yet.
     long (*metal_frames)(void) = (long (*)(void))dlsym(RTLD_DEFAULT, "winehost_metal_frames");
-    printf("[clock] %.1f s, %ld frames\n", CFAbsoluteTimeGetCurrent() - app_started, metal_frames ? metal_frames() : 0);
+    const long frames = metal_frames ? metal_frames() : 0;
+    printf("[clock] %.1f s, %ld frames\n", CFAbsoluteTimeGetCurrent() - app_started, frames);
+    // The game's run record, for the library's look at how it went (WinPadJudgeLastRun).
+    static int tick;
+    if (++tick % 2 == 0) WinPadRunProgress(frames + gdi_frames);
   });
   dispatch_resume(timer);
   static dispatch_source_t keep;
@@ -94,6 +114,24 @@ static void PressTestButton(void);
 static BOOL mouse_test;  // "mouseTest": CI moves the mouse and clicks the window through winehost_post_mouse
 static void ClickTest(void);
 
+void WinPadLogLaunch(NSString* what) {
+  static double started;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    struct kinfo_proc info;
+    size_t size = sizeof info;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    started = !sysctl(mib, 4, &info, &size, NULL, 0) && info.kp_proc.p_starttime.tv_sec
+                  ? info.kp_proc.p_starttime.tv_sec + info.kp_proc.p_starttime.tv_usec / 1e6
+                  : now.tv_sec + now.tv_usec / 1e6;
+  });
+  struct timeval now;
+  gettimeofday(&now, NULL);
+  NSLog(@"[launch] %@: %.0f ms since the process started", what, (now.tv_sec + now.tv_usec / 1e6 - started) * 1000);
+}
+
 static NSString* DocumentsPath(NSString* name) {
   NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
   return [docs stringByAppendingPathComponent:name];
@@ -103,17 +141,21 @@ static NSString* ReadLog(void) {
   return [NSString stringWithContentsOfFile:DocumentsPath(@"wine.log") encoding:NSUTF8StringEncoding error:nil] ?: @"";
 }
 
-// The end of the log, for the screen: a game's log grows for as long as it runs.
-static NSString* ReadLogTail(void) {
+// The end of the log, KEEP bytes, for the screen: a game's log grows for as long as it runs.
+static NSString* ReadLogEnd(unsigned long long keep) {
   NSFileHandle* f = [NSFileHandle fileHandleForReadingAtPath:DocumentsPath(@"wine.log")];
   if (!f) return @"";
-  const unsigned long long size = [f seekToEndOfFile], keep = 64 * 1024;
+  const unsigned long long size = [f seekToEndOfFile];
   [f seekToFileOffset:size > keep ? size - keep : 0];
   NSData* data = [f readDataToEndOfFile];
   [f closeFile];
   NSString* tail = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?:
                    [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
   return size > keep ? [@"…\n" stringByAppendingString:tail] : tail;
+}
+
+static NSString* ReadLogTail(void) {
+  return ReadLogEnd(64 * 1024);
 }
 
 // The program to run: WINPAD_PROGRAM (set by an Xcode scheme), else the
@@ -129,9 +171,16 @@ static NSString* ProgramName(void) {
 
 // Shows the newest frame of the program's window (winehost_frame_hook).
 static UIImageView* frame_view;
+// A game that draws its window with GDI or OpenGL (no Metal layer): once that window is as
+// large as a game's screen, 640x480 or more, its picture takes the whole screen as a Metal
+// layer does, the log hidden (viewDidLayoutSubviews). A launcher or a settings dialog is
+// smaller and stays above the log.
+static BOOL frame_fill;
+static BOOL metal_fill;
 
 static void ShowFrame(void* hwnd, int width, int height, int stride, const void* bits) {
   (void)hwnd;
+  gdi_frames++;
   CFDataRef data = CFDataCreate(NULL, bits, (CFIndex)stride * height);
   CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
   CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
@@ -154,13 +203,19 @@ static void ShowFrame(void* hwnd, int width, int height, int stride, const void*
           ClickTest();
         });
       frame_view.image = image;
+      if (metal_fill && !frame_fill && width >= 640 && height >= 480) {
+        frame_fill = YES;
+        UIViewController* root = frame_view.window.rootViewController;
+        [root.view setNeedsLayout];
+        [root setNeedsStatusBarAppearanceUpdate];
+        [root setNeedsUpdateOfHomeIndicatorAutoHidden];
+      }
     });
 }
 
 // The view DXMT's Metal layers go on (host/metal-display.m looks this up):
 // 640 wide at most for the cube, as large as fits for a game.
 static UIView* metal_view;
-static BOOL metal_fill;
 // A game's picture: where its Metal layer goes (game_rect, set by the layout)
 // and whether it has one yet.
 static CGRect game_rect;
@@ -510,10 +565,87 @@ static BOOL pad_in[2][PadCount];  // what the controllers and the touch controll
 static BOOL pad_down[256];        // the keys the controllers hold down
 static BOOL pad_sent;             // a controller has sent a key
 
+// A game that reads a controller itself (its "padMode", WinPadAuto.m for games that import
+// XInput): the controllers go to it as one instead of as keys, through Madeira's bridge
+// (WiniosGamepad.h). "xinput": an Xbox controller, which Wine's xinput reads through win32u
+// (ios_gamepad_query), 32- and 64-bit. "hid": a generic HID game controller the wineserver
+// serves (hidpad_ios.c, MADEIRA_HIDPAD), which DirectInput, hid.dll and Windows.Gaming.Input see.
+enum { PadAsKeys, PadAsXInput, PadAsHID };
+static int pad_native = PadAsKeys;
+static struct winios_gamepad pad_sample;
+static BOOL pad_sample_set;
+static float pad_analog[6];       // the controller's left x, y, right x, y, left and right trigger
+static BOOL pad_thumb[2];         // its stick buttons
+static BOOL pad_controller;       // a controller is connected
+static BOOL pad_touch;            // the touch controller is on the screen
+
+static int16_t PadAxis(float value, BOOL minus, BOOL plus) {
+  if (plus && !minus) return 32767;
+  if (minus && !plus) return -32768;
+  const float v = value > 1 ? 1 : value < -1 ? -1 : value;
+  return (int16_t)(v < 0 ? v * 32768 : v * 32767);
+}
+
+// Gives the game the state of both controllers as one (ApplyPad's PAD_IN, with the
+// controller's sticks and triggers as they are).
+static void WritePad(void) {
+  if (pad_native == PadAsKeys) return;
+  const BOOL* c = pad_in[PadFromController];
+  const BOOL* t = pad_in[PadFromTouch];
+#define HELD(i) (c[i] || t[i])
+  static const struct {
+    int input;
+    uint16_t bit;
+  } map[] = {{PadUp, 0x0001},   {PadDown, 0x0002}, {PadLeft, 0x0004}, {PadRight, 0x0008}, {PadMenu, 0x0010},
+             {PadOptions, 0x0020}, {PadL1, 0x0100}, {PadR1, 0x0200}, {PadA, 0x1000},   {PadB, 0x2000},
+             {PadX, 0x4000},    {PadY, 0x8000}};
+  struct winios_gamepad p = {0};
+  p.connected = pad_controller || pad_touch;
+  uint16_t buttons = 0;
+  for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+    if (HELD(map[i].input)) buttons |= map[i].bit;
+  if (pad_thumb[0]) buttons |= 0x0040;
+  if (pad_thumb[1]) buttons |= 0x0080;
+  p.buttons = buttons;
+  // The touch controller's sticks and triggers are all or nothing; a controller's as they are.
+  p.lx = PadAxis(pad_analog[0], t[PadLLeft], t[PadLRight]);
+  p.ly = PadAxis(pad_analog[1], t[PadLDown], t[PadLUp]);
+  p.rx = PadAxis(pad_analog[2], t[PadRLeft], t[PadRRight]);
+  p.ry = PadAxis(pad_analog[3], t[PadRDown], t[PadRUp]);
+  p.left_trigger = t[PadL2] ? 255 : (uint8_t)(pad_analog[4] * 255);
+  p.right_trigger = t[PadR2] ? 255 : (uint8_t)(pad_analog[5] * 255);
+#undef HELD
+  if (pad_sample_set && !memcmp(&p, &pad_sample, sizeof(p))) return;
+  if (!pad_sample_set || p.buttons != pad_sample.buttons || p.connected != pad_sample.connected)
+    printf("gamepad: %s buttons %#x%s\n", pad_native == PadAsHID ? "HID" : "XInput", p.buttons,
+           p.connected ? "" : " (not connected)");
+  pad_sample = p;
+  pad_sample_set = YES;
+  if (pad_native == PadAsXInput) {
+    // The bridge numbers the samples (packet) itself.
+    winios_gamepad_set_state(0, p.connected ? &p : NULL);
+    return;
+  }
+  struct winios_hidpad h = {0};
+  h.connected = p.connected;
+  h.buttons = p.buttons;
+  if (p.left_trigger > 30) h.buttons |= WINIOS_HIDPAD_L2;
+  if (p.right_trigger > 30) h.buttons |= WINIOS_HIDPAD_R2;
+  h.lx = p.lx, h.ly = p.ly, h.rx = p.rx, h.ry = p.ry;
+  h.left_trigger = p.left_trigger, h.right_trigger = p.right_trigger;
+  h.battery = WINIOS_HIDPAD_BATTERY_UNKNOWN;
+  winios_hidpad_set_state(p.connected ? &h : NULL);
+}
+
 // Sends the keys whose state changed with this snapshot of a controller's
 // inputs; a key is down while either controller holds an input that is it.
 static void ApplyPad(int from, const BOOL in[PadCount]) {
   memcpy(pad_in[from], in, sizeof pad_in[from]);
+  if (pad_native != PadAsKeys) {
+    pad_sent = YES;
+    WritePad();
+    return;
+  }
   BOOL want[256] = {NO};
   for (int i = 0; i < PadCount; i++) {
     // The stick that moves the mouse is no keys.
@@ -543,6 +675,82 @@ static void RequestExit(void) {
     if (exit_alert && exit_now) exit_now();
     else if (exit_asked) exit_asked();
   });
+}
+
+// A Mac (Mac Catalyst, or the iPad app on a Mac): AppKit is in the process. UIKit has no API
+// for what follows, so the app reaches AppKit's classes through the runtime.
+static BOOL OnMac(void) { return NSProcessInfo.processInfo.isMacCatalystApp; }
+
+static id Send(id target, const char* selector) {
+  return target ? ((id (*)(id, SEL))objc_msgSend)(target, sel_registerName(selector)) : nil;
+}
+
+// The app's window goes full screen as the app starts, as a game console's screen; the
+// "macFullScreen" setting NO keeps a window. Tries again for a while: AppKit makes the window
+// after the scene shows. Returns YES when there is nothing more to do.
+static BOOL MacFullScreen(void) {
+  id setting = [NSUserDefaults.standardUserDefaults objectForKey:@"macFullScreen"];
+  if (!OnMac() || (setting && ![setting boolValue])) return YES;
+  id app = Send((id)NSClassFromString(@"NSApplication"), "sharedApplication");
+  // Only while the app is the active one (under Xcode it may still be Xcode): AppKit then starts
+  // the transition without UIKit's freeze, and its end thaws what was never frozen.
+  if (!app || !((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("isActive"))) return NO;
+  NSArray* windows = Send(app, "windows");
+  const SEL toggle = sel_registerName("toggleFullScreen:");
+  for (id window in windows) {
+    if (![window respondsToSelector:toggle] || ![window respondsToSelector:sel_registerName("styleMask")]) continue;
+    const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(window, sel_registerName("styleMask"));
+    const BOOL visible = ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isVisible")) &&
+                         ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) &&
+                         !((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("inLiveResize"));
+    // NSWindowStyleMaskResizable (the app's own window, not an alert's), NSWindowStyleMaskFullScreen.
+    if (!visible || !(mask & (1 << 3))) continue;
+    if (!(mask & (1 << 14))) ((void (*)(id, SEL, id))objc_msgSend)(window, toggle, nil);
+    return YES;
+  }
+  return NO;
+}
+
+// Only once the window has opened and is the key window: toggled while it still opens,
+// UIKit's scene ends with "Unbalanced state change freezing/thawing!".
+static BOOL mac_full_done, mac_full_pending;
+
+static void MacFullScreenSoon(int tries, int64_t delay_ms) {
+  if (mac_full_done || mac_full_pending) return;
+  mac_full_pending = YES;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    mac_full_pending = NO;
+    if (MacFullScreen()) mac_full_done = YES;
+    else if (tries > 1) MacFullScreenSoon(tries - 1, 500);
+  });
+}
+
+// Wine runs once per process: on a Mac, ending the game opens the app again (a new instance,
+// through LaunchServices) with its library, then this one ends (THEN). Without AppKit's
+// workspace, or when it does not answer in 3 s, THEN all the same.
+static void MacRelaunch(void (^then)(void)) {
+  __block BOOL done = NO;
+  void (^finish)(void) = ^{
+    if (done) return;
+    done = YES;
+    then();
+  };
+  id workspace = Send((id)NSClassFromString(@"NSWorkspace"), "sharedWorkspace");
+  id config = Send((id)NSClassFromString(@"NSWorkspaceOpenConfiguration"), "configuration");
+  const SEL open = sel_registerName("openApplicationAtURL:configuration:completionHandler:");
+  if (!workspace || !config || ![workspace respondsToSelector:open]) {
+    finish();
+    return;
+  }
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setCreatesNewApplicationInstance:"), YES);
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setActivates:"), YES);
+  void (^opened)(id, NSError*) = ^(id app, NSError* error) {
+    printf("WinPad Wine: the app opens again with the library: %s\n",
+           error ? error.localizedDescription.UTF8String : "started");
+    dispatch_async(dispatch_get_main_queue(), finish);
+  };
+  ((void (*)(id, SEL, NSURL*, id, id))objc_msgSend)(workspace, open, NSBundle.mainBundle.bundleURL, config, opened);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), finish);
 }
 
 static void ReadPad(GCExtendedGamepad* pad) {
@@ -589,6 +797,16 @@ static void ReadPad(GCExtendedGamepad* pad) {
       [PadRLeft] = right.xAxis.value < -tilt,
       [PadRRight] = right.xAxis.value > tilt,
   };
+  pad_analog[0] = stick.xAxis.value;
+  pad_analog[1] = stick.yAxis.value;
+  pad_analog[2] = right.xAxis.value;
+  pad_analog[3] = right.yAxis.value;
+  pad_analog[4] = pad.leftTrigger.value;
+  pad_analog[5] = pad.rightTrigger.value;
+  if (@available(iOS 12.1, *)) {
+    pad_thumb[0] = pad.leftThumbstickButton.pressed;
+    pad_thumb[1] = pad.rightThumbstickButton.pressed;
+  }
   GCControllerDirectionPad* mouse_stick = pad_mouse_stick == PadLUp ? stick : right;
   pad_stick[0] = CGPointMake(mouse_stick.xAxis.value, mouse_stick.yAxis.value);
   ApplyPad(PadFromController, in);
@@ -876,6 +1094,8 @@ static void Gamepads(UIView* view, NSDictionary* settings) {
   void (^attach)(GCController*) = ^(GCController* c) {
     if (!c.extendedGamepad) return;
     printf("gamepad: %s connected\n", (c.vendorName ?: @"a controller").UTF8String);
+    pad_controller = YES;
+    WritePad();
     // The Xbox/Home button ends the game (RequestExit) instead of opening the system's menu.
     if (@available(iOS 14.0, *)) c.extendedGamepad.buttonHome.preferredSystemGestureState = GCSystemGestureStateDisabled;
     c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad* pad, GCControllerElement* element) {
@@ -887,6 +1107,8 @@ static void Gamepads(UIView* view, NSDictionary* settings) {
     touch_pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [view addSubview:touch_pad];
     printf("gamepad: the touch controller connected\n");
+    pad_touch = YES;
+    WritePad();
   }
   for (GCController* c in GCController.controllers) attach(c);
   NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
@@ -901,6 +1123,12 @@ static void Gamepads(UIView* view, NSDictionary* settings) {
                        queue:NSOperationQueue.mainQueue
                   usingBlock:^(NSNotification* note) {
                     const BOOL none[PadCount] = {NO};
+                    BOOL any = NO;
+                    for (GCController* c in GCController.controllers)
+                      if (c.extendedGamepad && c != note.object) any = YES;
+                    pad_controller = any;
+                    memset(pad_analog, 0, sizeof(pad_analog));
+                    pad_thumb[0] = pad_thumb[1] = NO;
                     ApplyPad(PadFromController, none);  // no key stays held by a controller that left
                   }];
 }
@@ -924,6 +1152,18 @@ static void PressTestButton(void) {
       ApplyPad(PadFromController, none);
     });
   });
+}
+
+// The Machine field of a Windows program's PE header (0x14c i386, 0x8664 x86-64), or 0.
+static unsigned PEMachine(NSString* path) {
+  NSFileHandle* f = [NSFileHandle fileHandleForReadingAtPath:path];
+  NSData* head = [f readDataOfLength:4096];
+  [f closeFile];
+  if (head.length < 64) return 0;
+  const uint8_t* b = head.bytes;
+  const uint32_t pe = b[0x3c] | b[0x3d] << 8 | b[0x3e] << 16 | (uint32_t)b[0x3f] << 24;
+  if (pe > head.length - 6 || memcmp(b + pe, "PE\0\0", 4)) return 0;
+  return b[pe + 4] | b[pe + 5] << 8;
 }
 
 // Windows path of a directory for FEX: Z: is the root, with a trailing backslash.
@@ -998,10 +1238,25 @@ static NSDictionary* ReadHandoff(NSString* folder) {
 // The DirectX DLLs from Microsoft MakePrefix linked in place of Wine's (d3dx9_30...).
 static NSArray<NSString*>* directx_native;
 
-static NSString* MakePrefix(NSString* bundle) {
+// What MakePrefix did to the registry: it runs before stdout goes to wine.log, so runWine
+// prints these there afterwards.
+static NSMutableArray<NSString*>* prefix_notes;
+
+static void PrefixNote(NSString* note) {
+  if (!prefix_notes) prefix_notes = [NSMutableArray new];
+  [prefix_notes addObject:note];
+  printf("%s\n", note.UTF8String);
+}
+
+// A 64-bit x86 program (x64 == YES) runs in an ARM64EC session instead: system32 (and
+// sysx64, as Madeira links it) is Madeira's arm64ec-windows set, whose ntdll hands the x86-64
+// code to FEX's ARM64EC module xtajit64.dll; syswow64 stays for the 32-bit programs it starts.
+static NSString* MakePrefix(NSString* bundle, BOOL x64) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSString* prefix = DocumentsPath(@"prefix");
-  NSDictionary* farms = @{@"syswow64" : @"i386-windows", @"system32" : @"aarch64-windows"};
+  const BOOL has_ec = [fm fileExistsAtPath:[bundle stringByAppendingPathComponent:@"arm64ec-windows/ntdll.dll"]];
+  NSDictionary* farms = x64 && has_ec ? @{@"syswow64" : @"i386-windows", @"system32" : @"arm64ec-windows", @"sysx64" : @"arm64ec-windows"}
+                                      : @{@"syswow64" : @"i386-windows", @"system32" : @"aarch64-windows"};
   for (NSString* farm in farms) {
     NSString* dir = [prefix stringByAppendingPathComponent:[@"drive_c/windows" stringByAppendingPathComponent:farm]];
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -1022,6 +1277,9 @@ static NSString* MakePrefix(NSString* bundle) {
   // lacks, and with the setting also those it has, loaded native first (ApplyGameSettings).
   directx_native = WinPadDirectXLink([prefix stringByAppendingPathComponent:@"drive_c/windows/syswow64"],
                                      [bundle stringByAppendingPathComponent:@"i386-windows"]);
+  // DLLs out of the game's own installers and Microsoft's Visual C++ (WinPadRedist.m): those Wine lacks.
+  WinPadExtraLink([prefix stringByAppendingPathComponent:@"drive_c/windows/syswow64"],
+                  [bundle stringByAppendingPathComponent:@"i386-windows"]);
   // The registry Wine's wineboot would have made: the builtin COM classes
   // the games need, such as DirectSound's audio device enumerator
   // (tests/wine-loader/prefix/system.reg, the same as run-host.sh's prefix).
@@ -1034,10 +1292,45 @@ static NSString* MakePrefix(NSString* bundle) {
   NSString* brought = [prefix stringByAppendingPathComponent:@"system.reg.app"];
   if (![fm fileExistsAtPath:[prefix stringByAppendingPathComponent:@"system.reg"]] ||
       ![fm contentsEqualAtPath:reg andPath:brought]) {
-    if ([fm fileExistsAtPath:brought]) printf("WinPad Wine: the app brings a new system.reg; HKEY_LOCAL_MACHINE starts anew\n");
+    if ([fm fileExistsAtPath:brought]) PrefixNote(@"WinPad Wine: the app brings a new system.reg; HKEY_LOCAL_MACHINE starts anew");
     for (NSString* path in @[ [prefix stringByAppendingPathComponent:@"system.reg"], brought ]) {
       [fm removeItemAtPath:path error:nil];
       [fm copyItemAtPath:reg toPath:path error:nil];
+    }
+  } else {
+    // The prefix's registry has to hold every key the app brings, whatever happened to it:
+    // a run whose server never read it (an early Mac build that looked for its files in the
+    // wrong place) saved its own registry over it, without the COM classes, and DirectSound
+    // then found no audio device. Keys it lacks are added; what the programs wrote stays.
+    NSString* mine = [prefix stringByAppendingPathComponent:@"system.reg"];
+    NSString* have = [NSString stringWithContentsOfFile:mine encoding:NSUTF8StringEncoding error:nil];
+    NSString* want = [NSString stringWithContentsOfFile:reg encoding:NSUTF8StringEncoding error:nil];
+    if (have && want) {
+      NSMutableSet<NSString*>* keys = [NSMutableSet new];
+      for (NSString* line in [have componentsSeparatedByString:@"\n"])
+        if ([line hasPrefix:@"["]) {
+          NSRange end = [line rangeOfString:@"]"];
+          if (end.location != NSNotFound) [keys addObject:[line substringToIndex:end.location + 1].lowercaseString];
+        }
+      NSMutableString* missing = [NSMutableString new];
+      NSUInteger added = 0;
+      BOOL copying = NO;
+      for (NSString* line in [want componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"["]) {
+          NSRange end = [line rangeOfString:@"]"];
+          copying = end.location != NSNotFound && ![keys containsObject:[line substringToIndex:end.location + 1].lowercaseString];
+          if (copying) {
+            [missing appendString:@"\n"];
+            added++;
+          }
+        }
+        if (copying) [missing appendFormat:@"%@\n", line];
+      }
+      if (added) {
+        NSString* merged = [[have hasSuffix:@"\n"] ? have : [have stringByAppendingString:@"\n"] stringByAppendingString:missing];
+        if ([merged writeToFile:mine atomically:YES encoding:NSUTF8StringEncoding error:nil])
+          PrefixNote([NSString stringWithFormat:@"WinPad Wine: the prefix's registry lacked %lu key(s) the app brings; added", (unsigned long)added]);
+      }
     }
   }
   return prefix;
@@ -1115,7 +1408,10 @@ static NSString* RegValueLine(NSString* name, id v) {
 // that changes one (its resolution...) keeps its own. Wine reads a key that is in the file
 // twice as one; its server writes the file anew when it saves. A 32-bit game sees
 // HKLM\Software through Wow6432Node. Returns what it did, for the log.
-static NSArray<NSString*>* AddRegistryDefaults(NSString* prefix, NSDictionary* registry, BOOL wow64) {
+// With FORCE (the values the app's automatic settings own, WinPadAuto.m's "registryForce": a
+// game's renderer, its Windows version) a value is written also when the key has it: Wine
+// takes the last one in the file.
+static NSArray<NSString*>* AddRegistryDefaults(NSString* prefix, NSDictionary* registry, BOOL wow64, BOOL force) {
   NSMutableArray<NSString*>* said = [NSMutableArray new];
   if (![registry isKindOfClass:NSDictionary.class]) return said;
   const long stamp = (long)NSDate.date.timeIntervalSince1970;
@@ -1169,11 +1465,11 @@ static NSArray<NSString*>* AddRegistryDefaults(NSString* prefix, NSDictionary* r
       NSString* key = name.length ? [NSString stringWithFormat:@"\"%@\"", RegEscape(name)].lowercaseString : @"@";
       if (!line) {
         [said addObject:[NSString stringWithFormat:@"registry: skipped %@\\%@ (not text, a number or hex)", full, name]];
-      } else if ([have containsObject:key]) {
+      } else if ([have containsObject:key] && !force) {
         [said addObject:[NSString stringWithFormat:@"registry: %@\\%@ kept as it is", full, name]];
       } else {
         [lines appendFormat:@"%@\n", line];
-        [said addObject:[NSString stringWithFormat:@"registry: %@ in %@ [%@]", line, file, path]];
+        [said addObject:[NSString stringWithFormat:@"registry%@: %@ in %@ [%@]", force ? @" (auto)" : @"", line, file, path]];
       }
     }
     if (!lines.length) continue;
@@ -1207,6 +1503,13 @@ static NSArray<NSString*>* ApplyGameSettings(WinPadGame* game, NSString* prefix,
   NSMutableArray<NSString*>* said = [NSMutableArray new];
   NSDictionary* s = game.settings ?: @{};
   if (game.profile) [said addObject:[NSString stringWithFormat:@"game profile %@", game.profile]];
+  // What the library read of the program and the automatic settings it picked (WinPadAuto.m).
+  if (game.traits)
+    [said addObject:[NSString stringWithFormat:@"detected %@, graphics %@, uses %@%@", [game.traits[@"machine"] integerValue] == 0x8664 ? @"64-bit" : @"32-bit",
+                                               game.traits[@"graphics"], [game.traits[@"uses"] componentsJoinedByString:@" "] ?: @"",
+                                               game.traits[@"installer"] ? [@", installer " stringByAppendingString:game.traits[@"installer"]] : @""]];
+  if (game.autoVariant)
+    [said addObject:[NSString stringWithFormat:@"automatic settings: variant %@ (%@)", game.autoVariant[@"id"], game.autoVariant[@"title"]]];
   NSMutableDictionary* dlls = [@{@"dinput8" : @"n,b"} mutableCopy];
   for (NSString* dll in directx_native) dlls[dll] = @"n,b";
   if (directx_native.count)
@@ -1225,6 +1528,26 @@ static NSArray<NSString*>* ApplyGameSettings(WinPadGame* game, NSString* prefix,
     [said addObject:[NSString stringWithFormat:@"the game's profile wants DirectX from Microsoft (%@), which is not "
                                                @"downloaded",
                                                [want_dx componentsJoinedByString:@" "]]];
+  // A game that reads a controller itself (padMode "xinput" or "hid"): the controllers go to
+  // it through Madeira's bridge instead of as keys (WritePad). The wineserver serves the HID
+  // controller only when MADEIRA_HIDPAD is set before it starts.
+  NSString* pad_mode = [s[@"padMode"] isKindOfClass:NSString.class] ? s[@"padMode"] : @"keys";
+  unsetenv("MADEIRA_HIDPAD");
+  memset(&pad_sample, 0, sizeof(pad_sample));
+  pad_sample_set = NO;
+  if ([pad_mode isEqualToString:@"xinput"]) {
+    pad_native = PadAsXInput;
+    [said addObject:@"controller: as an Xbox controller (XInput)"];
+  } else if ([pad_mode isEqualToString:@"hid"]) {
+    pad_native = PadAsHID;
+    setenv("MADEIRA_HIDPAD", "generic", 1);
+    setenv("MADEIRA_HIDPAD_NAME", "WinPad Controller", 1);
+    [said addObject:@"controller: as a HID game controller (DirectInput)"];
+  } else {
+    pad_native = PadAsKeys;
+    [said addObject:@"controller: as keys"];
+  }
+  WritePad();
   NSCharacterSet* bad_dll = [NSCharacterSet characterSetWithCharactersInString:@"=;,\" "];
   NSCharacterSet* bad_order = [NSCharacterSet characterSetWithCharactersInString:@"nbd, "].invertedSet;
   if ([s[@"dllOverrides"] isKindOfClass:NSDictionary.class]) {
@@ -1277,7 +1600,9 @@ static NSArray<NSString*>* ApplyGameSettings(WinPadGame* game, NSString* prefix,
     merged[key] = values;
     registry = merged;
   }
-  [said addObjectsFromArray:AddRegistryDefaults(prefix, registry, [game.arch isEqualToString:@"32bit"])];
+  [said addObjectsFromArray:AddRegistryDefaults(prefix, registry, [game.arch isEqualToString:@"32bit"], NO)];
+  if ([s[@"registryForce"] isKindOfClass:NSDictionary.class])
+    [said addObjectsFromArray:AddRegistryDefaults(prefix, s[@"registryForce"], [game.arch isEqualToString:@"32bit"], YES)];
   // Empty folders the game writes into (Mafia's Maps): copying a game often leaves them out,
   // and then its saves fail with "path not found".
   if ([s[@"folders"] isKindOfClass:NSArray.class] && game.folder.length) {
@@ -1386,8 +1711,11 @@ static CFTimeInterval fps_shown;
   mouse_test = [self.program isEqualToString:@"window"] && !gamepad_test &&
                [NSUserDefaults.standardUserDefaults boolForKey:@"mouseTest"];
 
-  NSString* previous = ReadLog();
+  // Whether the last run finished: its log's end has the marker (only the end is read: a game's
+  // log can be large, and this is on the main thread before the game starts).
+  NSString* previous = ReadLogEnd(1 << 20);
   if (previous.length && ![previous containsString:FinishedMarker]) {
+    if (![self.program isEqualToString:@"game"]) previous = ReadLog();
     [NSFileManager.defaultManager removeItemAtPath:DocumentsPath(@"wine.log.crashed") error:nil];
     [NSFileManager.defaultManager moveItemAtPath:DocumentsPath(@"wine.log")
                                           toPath:DocumentsPath(@"wine.log.crashed")
@@ -1430,15 +1758,25 @@ static CFTimeInterval fps_shown;
   [[NSJSONSerialization dataWithJSONObject:saved options:0 error:nil] writeToFile:HandoffNext() atomically:YES];
   UIAlertController* tell = [UIAlertController
       alertControllerWithTitle:[NSString stringWithFormat:@"Spustit %@", [next[@"exe"] lastPathComponent]]
-                       message:@"Program spouští hru jako další program, a to WinPad neumí současně. Aplikace se "
-                               @"zavře; až ji znovu otevřeš, spustí se rovnou hra."
+                       message:OnMac() ? @"Program spouští hru jako další program, a to WinPad neumí současně. "
+                                         @"Aplikace se zavře a znovu otevře rovnou se hrou."
+                                       : @"Program spouští hru jako další program, a to WinPad neumí současně. Aplikace se "
+                                         @"zavře; až ji znovu otevřeš, spustí se rovnou hra."
                 preferredStyle:UIAlertControllerStyleAlert];
   [tell addAction:[UIAlertAction actionWithTitle:@"Zavřít a spustit hru"
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction* action) {
+                                           WinPadRunEnded(@"handoff", 0);
                                            printf("WinPad Wine: closing for the handed-over program\n%s, exit 0\n",
                                                   FinishedMarker.UTF8String);
                                            fflush(stdout);
+                                           // A Mac opens the app again, which starts the game.
+                                           if (OnMac()) {
+                                             MacRelaunch(^{
+                                               exit(0);
+                                             });
+                                             return;
+                                           }
                                            UIApplication* app = UIApplication.sharedApplication;
                                            const SEL suspend = NSSelectorFromString(@"suspend");
                                            if ([app respondsToSelector:suspend]) ((void (*)(id, SEL))objc_msgSend)(app, suspend);
@@ -1462,14 +1800,24 @@ static CFTimeInterval fps_shown;
   if (exit_alert) return;
   UIAlertController* ask = [UIAlertController
       alertControllerWithTitle:@"Ukončit hru?"
-                       message:@"Neuložený postup se ztratí. Aplikace se zavře a po dalším otevření ukáže "
-                               @"knihovnu her.\n\nNa ovladači: A ukončit, B zpět do hry."
+                       message:OnMac() ? @"Neuložený postup se ztratí. Aplikace se otevře znovu s knihovnou her.\n\n"
+                                         @"Klávesnice: Enter nebo ⌘⇧Esc ukončit, Esc zpět do hry.\n"
+                                         @"Na ovladači: A ukončit, B zpět do hry."
+                                       : @"Neuložený postup se ztratí. Aplikace se zavře a po dalším otevření ukáže "
+                                         @"knihovnu her.\n\nNa ovladači: A ukončit, B zpět do hry."
                 preferredStyle:UIAlertControllerStyleAlert];
   exit_now = ^{
     // The log ends as a finished run, not one that crashed (wine.log.crashed).
+    WinPadRunEnded(@"player", 0);
     printf("WinPad Wine: the player ended the game (Exit)\n%s, exit 0\n", FinishedMarker.UTF8String);
     fflush(stdout);
     exit_alert = nil;
+    if (OnMac()) {
+      MacRelaunch(^{
+        exit(0);
+      });
+      return;
+    }
     // To the home screen first, as when the player leaves the app, then gone: Wine cannot
     // start a second game in this process.
     UIApplication* app = UIApplication.sharedApplication;
@@ -1484,20 +1832,69 @@ static CFTimeInterval fps_shown;
                                         handler:^(UIAlertAction* action) {
                                           exit_alert = nil;
                                         }]];
-  [ask addAction:[UIAlertAction actionWithTitle:@"Ukončit hru"
-                                          style:UIAlertActionStyleDestructive
-                                        handler:^(UIAlertAction* action) {
-                                          exit_now();
-                                        }]];
+  UIAlertAction* end = [UIAlertAction actionWithTitle:@"Ukončit hru"
+                                                style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction* action) {
+                                                exit_now();
+                                              }];
+  [ask addAction:end];
+  // Enter on a keyboard ends the game, Esc (the cancel action) goes back to it.
+  ask.preferredAction = end;
   exit_alert = ask;
   UIViewController* top = self;
   while (top.presentedViewController) top = top.presentedViewController;
   [top presentViewController:ask animated:YES completion:nil];
 }
 
+// The keyboard reaches the program through GameController (HardwareKeyboard). UIKit gets
+// the same keys too: one that no responder takes, a Mac answers with its alert sound, on
+// every key the game is played with. The program's screen takes them all and does nothing.
+- (BOOL)canBecomeFirstResponder {
+  return YES;
+}
+
+// ⌘⇧Esc ends the game (asks first; pressed again it ends it), as the controller's Home button.
+- (NSArray<UIKeyCommand*>*)keyCommands {
+  UIKeyCommand* end = [UIKeyCommand commandWithTitle:@"Ukončit hru"
+                                               image:nil
+                                              action:@selector(endGameKey:)
+                                               input:UIKeyInputEscape
+                                       modifierFlags:UIKeyModifierCommand | UIKeyModifierShift
+                                        propertyList:nil];
+  end.wantsPriorityOverSystemBehavior = YES;
+  return @[ end ];
+}
+
+- (void)endGameKey:(UIKeyCommand*)command {
+  RequestExit();
+}
+
+static BOOL AllKeys(NSSet<UIPress*>* presses) {
+  for (UIPress* press in presses)
+    if (!press.key) return NO;
+  return presses.count > 0;
+}
+
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesBegan:presses withEvent:event];
+}
+
+- (void)pressesChanged:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesChanged:presses withEvent:event];
+}
+
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesEnded:presses withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesCancelled:presses withEvent:event];
+}
+
 // The touch controller goes on the window, so the controllers start once it shows.
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
+  [self becomeFirstResponder];
   static BOOL started;
   if (started || !([self.program isEqualToString:@"game"] || gamepad_test)) return;
   started = YES;
@@ -1515,7 +1912,9 @@ static CFTimeInterval fps_shown;
   printf("mouse: a finger on the picture is %s; %s moves the mouse; speed %.2f\n",
          [touch_mouse isEqualToString:@"off"] ? "nothing" : touch_mouse.UTF8String,
          pad_mouse_stick == PadRUp ? "the right stick" : pad_mouse_stick == PadLUp ? "the left stick" : "no stick", mouse_speed);
-  Gamepads(gamepad_test || !touch || [touch boolValue] ? self.view : nil, self.game.settings);
+  // A Mac has a keyboard, a mouse and maybe a controller: no touch controller unless asked for.
+  const BOOL touch_default = !winpad_jit_on_mac();
+  Gamepads(gamepad_test || (touch ? [touch boolValue] : touch_default) ? self.view : nil, self.game.settings);
   if (pad_mouse_stick >= 0) {
     stick_mouse = [WinPadStickMouse new];
     [[CADisplayLink displayLinkWithTarget:stick_mouse selector:@selector(tick:)] addToRunLoop:NSRunLoop.mainRunLoop
@@ -1563,6 +1962,17 @@ static CFTimeInterval fps_shown;
     [CATransaction setDisableActions:YES];
     game_layer.frame = frame;
     [CATransaction commit];
+    [self placeFps];
+    return;
+  }
+  if (self.status && frame_fill) {
+    // A game's GDI or OpenGL window as its screen: the whole screen, in its own shape.
+    const UIEdgeInsets safe = self.view.safeAreaInsets;
+    game_rect = picture_avoids_cutout ? UIEdgeInsetsInsetRect(b, UIEdgeInsetsMake(0, safe.left, 0, safe.right)) : b;
+    self.view.backgroundColor = UIColor.blackColor;
+    self.status.hidden = YES;
+    self.text.hidden = YES;
+    frame_view.frame = game_rect;
     [self placeFps];
     return;
   }
@@ -1629,11 +2039,11 @@ static CFTimeInterval fps_shown;
 }
 
 - (BOOL)prefersStatusBarHidden {
-  return game_has_layer;
+  return game_has_layer || frame_fill;
 }
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
-  return game_has_layer;
+  return game_has_layer || frame_fill;
 }
 
 - (void)showLog {
@@ -1669,11 +2079,16 @@ static CFTimeInterval fps_shown;
   const BOOL window = [name isEqualToString:@"window"];
   // The Direct3D test programs (tests/wine-i386/d3d9-cube.c, d3d11-triangle.c): JIT, no image.
   NSDictionary<NSString*, NSString*>* d3d_tests =
-      @{@"d3d9-cube" : @"MADEIRA-D3D9", @"d3d11-triangle" : @"WINPAD-D3D11", @"d3d10-triangle" : @"WINPAD-D3D10"};
+      @{@"d3d9-cube" : @"MADEIRA-D3D9", @"d3d11-triangle" : @"WINPAD-D3D11", @"d3d10-triangle" : @"WINPAD-D3D10",
+        @"gl-triangle" : @"WINPAD-GL"};
   NSString* d3d_tag = d3d_tests[name];
   const BOOL cube = d3d_tag != nil, game = [name isEqualToString:@"game"];
-  NSString* bundle = NSBundle.mainBundle.bundlePath;
-  NSString* prefix = MakePrefix(bundle);
+  NSString* bundle = NSBundle.mainBundle.resourcePath;
+  // A 64-bit game (PE machine AMD64) runs through ARM64EC (MakePrefix), always with the JIT.
+  NSString* game_exe = game ? DocumentsPath((self.game ? self.game.exe : [NSUserDefaults.standardUserDefaults stringForKey:@"game"]) ?: @"")
+                            : nil;
+  const BOOL x64 = game_exe && PEMachine(game_exe) == 0x8664;
+  NSString* prefix = MakePrefix(bundle, x64);
   // Each game of the library keeps its code maps apart, in fexcache/<its folder>: one folder
   // per game to copy off for WinPad Translator. The test programs use fexcache itself.
   NSString* cache = self.game ? DocumentsPath([@"fexcache" stringByAppendingPathComponent:self.game.folder])
@@ -1697,6 +2112,8 @@ static CFTimeInterval fps_shown;
   setvbuf(stdout, NULL, _IONBF, 0);
   setvbuf(stderr, NULL, _IONBF, 0);
   StartLogClock();
+  for (NSString* note in prefix_notes) printf("%s\n", note.UTF8String);
+  [prefix_notes removeAllObjects];
 
   // The same environment as CI's NoJIT run of the program
   // (tests/wine-loader/run-host.sh): the AOT image only holds the x86 code
@@ -1758,6 +2175,9 @@ static CFTimeInterval fps_shown;
     // winpad.json (its profile) may add more.
     for (NSString* line in ApplyGameSettings(self.game, prefix, game_args))
       printf("WinPad Wine: %s\n", line.UTF8String);
+    // How this run goes, for the library's next look (a start that failed tries the next
+    // variant of the automatic settings).
+    if (self.game && !self.record) WinPadRunStarted(self.game.folder, self.game.autoVariant[@"id"], self.game.autoVariant[@"title"]);
   }
   // The game has an AOT image only where game-aot.sh put one into the
   // project on the Mac it was built on; without it the game runs with the JIT.
@@ -1775,6 +2195,11 @@ static CFTimeInterval fps_shown;
       game_image = nil;
       printf("WinPad Wine: the game runs with FEX's JIT, not an AOT image\n");
     }
+  }
+  if (x64) {
+    // FEX's ARM64EC module has no AOT images yet: a 64-bit game needs the JIT.
+    game_image = nil;
+    printf("WinPad Wine: 64-bit x86 program, running it through ARM64EC (arm64ec-windows) with FEX's JIT\n");
   }
   if (game_image && self.game.folderImageNote) printf("WinPad Wine: %s\n", self.game.folderImageNote.UTF8String);
   // An image in the game folder loads only if it is signed by the app's team; else the bundle's.
@@ -1794,7 +2219,11 @@ static CFTimeInterval fps_shown;
     printf("WinPad Wine: recording the game's code maps with the JIT into %s\n",
            [cache stringByAppendingPathComponent:@"codemap/new"].UTF8String);
   }
-  if (!cube && (!game || game_image)) {
+  // The Mac Catalyst app carries no AOT images: its test programs run with FEX's JIT, which
+  // winehost.c maps itself as in a simulator.
+  const BOOL catalyst_jit = TARGET_OS_MACCATALYST && !game;
+  if (catalyst_jit) printf("WinPad Wine: Mac Catalyst: the program runs with FEX's JIT, no AOT image\n");
+  if (!cube && !catalyst_jit && (!game || game_image)) {
     // Each program has its own AOT image: hello's is fexaot.dylib, NAME's fexaot-NAME.dylib.
     NSString* path = game ? game_image
                           : [frameworks stringByAppendingPathComponent:[name isEqualToString:@"hello"]
@@ -1854,6 +2283,18 @@ static CFTimeInterval fps_shown;
   args[argc] = NULL;
   const int status = winehost_main(argc, args);
   NSString* log = ReadLog();
+  if (game) {
+    NSRegularExpression* re = [NSRegularExpression regularExpressionWithPattern:@"winehost: Wine process exited with code (-?\\w+)"
+                                                                        options:0
+                                                                          error:nil];
+    NSTextCheckingResult* m = [re matchesInString:log options:0 range:NSMakeRange(0, log.length)].lastObject;
+    unsigned code = status ? (unsigned)status : 0;
+    if (m) {
+      NSString* text = [log substringWithRange:[m rangeAtIndex:1]];
+      code = (unsigned)strtoul(text.UTF8String, NULL, 0);
+    }
+    WinPadRunEnded(@"exited", (int)code);
+  }
   const BOOL ok = cube   ? [log containsString:[d3d_tag stringByAppendingString:@": done, frames presented = "]] &&
                              [log containsString:@"winehost: Wine process exited with code 43"]
                   : game ? [log containsString:@"winehost: Wine process exited with code 0"]
@@ -1865,8 +2306,10 @@ static CFTimeInterval fps_shown;
   printf("%s, exit %d\n", FinishedMarker.UTF8String, ok ? 0 : 1);
 
   self.summary = !ok    ? [NSString stringWithFormat:@"FAILED (winehost %d)\n\n", status]
-                 : cube ? [NSString stringWithFormat:@"OK: the 32-bit %@ program presented its frames through DXMT and Metal.\n\n",
-                                                     [d3d_tag componentsSeparatedByString:@"-"].lastObject]
+                 : cube ? [NSString stringWithFormat:@"OK: the 32-bit %@ program presented its frames through %@.\n\n",
+                                                     [d3d_tag componentsSeparatedByString:@"-"].lastObject,
+                                                     [d3d_tag isEqualToString:@"WINPAD-GL"] ? @"gl4es and OpenGL ES"
+                                                                                           : @"DXMT and Metal"]
                  : game ? @"OK: the game ended with exit code 0.\n\n"
                  : window ? @"OK: the x86 program drew its window and took a tap in Wine from the AOT image, without a JIT.\n\n"
                           : @"OK: the x86 program ran in Wine from the AOT image, without a JIT.\n\n";
@@ -1884,7 +2327,24 @@ static CFTimeInterval fps_shown;
 @end
 
 @implementation WineSceneDelegate
+// A Mac: full screen a second after the window first became active (MacFullScreenSoon).
+- (void)sceneDidBecomeActive:(UIScene*)scene {
+  // Started from Xcode or in the background, the app becomes the active one only later: then.
+  static BOOL observing;
+  if (!observing && OnMac()) {
+    observing = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:@"NSApplicationDidBecomeActiveNotification"
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification* note) {
+                                                  MacFullScreenSoon(10, 500);
+                                                }];
+  }
+  MacFullScreenSoon(10, 1000);
+}
+
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
+  WinPadLogLaunch(@"scene");
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
   if (![ProgramName() isEqualToString:@"library"]) {
     self.window.rootViewController = [WineViewController new];
@@ -1946,7 +2406,7 @@ static CFTimeInterval fps_shown;
       // What the game would be started with (its winpad.json): the registry values go into the
       // prefix for real, so that the runs after this one load them.
       NSMutableArray<NSString*>* game_args = [NSMutableArray new];
-      for (NSString* line in ApplyGameSettings(game, MakePrefix(NSBundle.mainBundle.bundlePath), game_args))
+      for (NSString* line in ApplyGameSettings(game, MakePrefix(NSBundle.mainBundle.resourcePath, [game.arch isEqualToString:@"64bit"]), game_args))
         report = [report stringByAppendingFormat:@"settings: %@\n", line];
       report = [report stringByAppendingFormat:@"%@\n", FinishedMarker];
       [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -1994,6 +2454,10 @@ static CFTimeInterval fps_shown;
 
 @implementation WineAppDelegate
 - (BOOL)application:(UIApplication*)application didFinishLaunchingWithOptions:(NSDictionary*)options {
+  // How much memory iPadOS lets the app have (more with the increased memory limit
+  // entitlement, WINPAD_MEMORY in WinPad.xcconfig): games' RAM and video memory share it.
+  printf("WinPad Wine: memory available to the app: %llu MB of %llu MB\n",
+         (unsigned long long)os_proc_available_memory() >> 20, NSProcessInfo.processInfo.physicalMemory >> 20);
   // StikDebug started the app with its script attached: the JIT pool is made now, while the
   // script waits for it (WinPadJIT.m).
   if (WinPadJITAttached()) {
@@ -2013,9 +2477,62 @@ static CFTimeInterval fps_shown;
 }
 @end
 
+// A Mac: Madeira's ntdll holds back 0x7200000000-0x73ffff0000 for the 32-bit guest (IOS_CAGE_BASE,
+// virtual_ios.c) with a fixed mapping, which replaces whatever is there. On an iPad nothing is;
+// macOS's malloc puts its 128 MB regions in that range too, and the app then died with SIGBUS in
+// malloc (read_nls_file) or CoreText on a page Wine had made inaccessible. So on a Mac:
+// - the app takes what is free of that range for itself first, before malloc gets there;
+// - the holdback's mmap (the app's mmap below, which the static Wine libraries link to) takes
+//   the range only when nothing else is in it, else it fails, which Madeira takes as no
+//   holdback (as it is written to), and malloc's memory stays as it is.
+#define WINPAD_CAGE_BASE 0x7200000000ULL
+#define WINPAD_CAGE_SIZE 0x200000000ULL
+#define WINPAD_CAGE_CHUNK (128ULL << 20)
+#define WINPAD_CAGE_HOLDBACK 0x1ffff0000ULL  // IOS_CAGE_REAL_SIZE
+static int on_mac_cage, cage_taken, cage_busy;
+static unsigned char cage_mine[WINPAD_CAGE_SIZE / WINPAD_CAGE_CHUNK];
+
+__attribute__((constructor)) static void TakeWineCage(void) {
+  if (!NSProcessInfo.processInfo.isMacCatalystApp) return;
+  on_mac_cage = 1;
+  for (unsigned i = 0; i < sizeof(cage_mine); i++) {
+    vm_address_t address = (vm_address_t)(WINPAD_CAGE_BASE + i * WINPAD_CAGE_CHUNK);
+    if (vm_allocate(mach_task_self(), &address, WINPAD_CAGE_CHUNK, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+      vm_protect(mach_task_self(), address, WINPAD_CAGE_CHUNK, TRUE, VM_PROT_NONE);
+      cage_mine[i] = 1;
+      cage_taken++;
+    } else {
+      cage_busy++;
+    }
+  }
+}
+
+extern void* __mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset);
+
+void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+  if (on_mac_cage && (flags & MAP_FIXED) && (uintptr_t)addr == WINPAD_CAGE_BASE && len == WINPAD_CAGE_HOLDBACK) {
+    for (unsigned i = 0; i < sizeof(cage_mine); i++)
+      if (cage_mine[i]) {
+        vm_deallocate(mach_task_self(), (vm_address_t)(WINPAD_CAGE_BASE + i * WINPAD_CAGE_CHUNK), WINPAD_CAGE_CHUNK);
+        cage_mine[i] = 0;
+      }
+    vm_address_t address = (vm_address_t)WINPAD_CAGE_BASE;
+    const BOOL free_range = vm_allocate(mach_task_self(), &address, len, VM_FLAGS_FIXED) == KERN_SUCCESS;
+    if (free_range) vm_protect(mach_task_self(), address, len, TRUE, (vm_prot_t)prot);
+    dprintf(2, "WinPad Wine: Mac: Wine's guest range at 0x%llx: the app had %d of %d parts before malloc; %s\n",
+            WINPAD_CAGE_BASE, cage_taken, cage_taken + cage_busy,
+            free_range ? "held back for Wine" : "something else is in it, so Wine runs without the holdback");
+    if (free_range) return (void*)address;
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  return __mmap(addr, len, prot, flags, fd, offset);
+}
+
 int main(int argc, char* argv[]) {
   app_started = CFAbsoluteTimeGetCurrent();
   @autoreleasepool {
+    WinPadLogLaunch(@"main");
     return UIApplicationMain(argc, argv, nil, NSStringFromClass([WineAppDelegate class]));
   }
 }
