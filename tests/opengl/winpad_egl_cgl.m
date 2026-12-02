@@ -599,6 +599,60 @@ static GLenum map_buffer( GLuint app_fbo, GLenum buf )
     return buf;
 }
 
+/* GL_EXTENSIONS of a legacy (2.1) context: games of the Quake III era copy the string into a
+ * fixed buffer (Medal of Honor: Allied Assault overflowed its own with macOS's 3 KB list and
+ * crashed, as on a modern PC without the driver's extension limit). Only the extensions of
+ * that time (up to about 2004) that macOS has, in macOS's order: well under 1 KB.
+ * WINPAD_GL_ALL_EXTENSIONS=1 gives the whole list. A core context keeps it (glGetStringi). */
+static const char *const old_extensions[] =
+{
+    "GL_ARB_multitexture", "GL_ARB_texture_env_add", "GL_ARB_texture_env_combine", "GL_ARB_texture_env_dot3",
+    "GL_ARB_texture_env_crossbar", "GL_ARB_texture_compression", "GL_ARB_texture_cube_map",
+    "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat", "GL_ARB_transpose_matrix",
+    "GL_ARB_multisample", "GL_ARB_point_parameters", "GL_ARB_depth_texture", "GL_ARB_shadow", "GL_ARB_window_pos",
+    "GL_ARB_vertex_program", "GL_ARB_fragment_program", "GL_ARB_vertex_buffer_object", "GL_ARB_occlusion_query",
+    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader", "GL_ARB_shading_language_100",
+    "GL_ARB_texture_non_power_of_two", "GL_ARB_point_sprite", "GL_ARB_draw_buffers", "GL_ARB_texture_rectangle",
+    "GL_EXT_abgr", "GL_EXT_bgra", "GL_EXT_blend_color", "GL_EXT_blend_func_separate", "GL_EXT_blend_minmax",
+    "GL_EXT_blend_subtract", "GL_EXT_draw_range_elements", "GL_EXT_fog_coord", "GL_EXT_multi_draw_arrays",
+    "GL_EXT_rescale_normal", "GL_EXT_secondary_color", "GL_EXT_separate_specular_color", "GL_EXT_shadow_funcs",
+    "GL_EXT_stencil_two_side", "GL_EXT_stencil_wrap", "GL_EXT_texture_compression_s3tc", "GL_EXT_texture_env_add",
+    "GL_EXT_texture_filter_anisotropic", "GL_EXT_texture_lod_bias", "GL_EXT_texture_rectangle",
+    "GL_ATI_texture_env_combine3", "GL_NV_blend_square", "GL_NV_fog_distance", "GL_NV_texgen_reflection",
+    "GL_SGIS_generate_mipmap", "GL_SGIS_texture_edge_clamp", "GL_SGIS_texture_lod", "GL_IBM_rasterpos_clip",
+};
+
+static const unsigned char *wrap_glGetString( GLenum name )
+{
+    static char *legacy;
+    const unsigned char *s = p_glGetString( name );
+    const char *all = getenv( "WINPAD_GL_ALL_EXTENSIONS" );
+
+    if (name != 0x1F03 /* GL_EXTENSIONS */ || !s || !current || current->core || (all && *all == '1')) return s;
+    pthread_mutex_lock( &lock );
+    if (!legacy && (legacy = calloc( 1, strlen( (const char *)s ) + 1 )))
+    {
+        const char *p = (const char *)s;
+        while (*p)
+        {
+            size_t len = strcspn( p, " " );
+            for (size_t i = 0; len && i < sizeof(old_extensions) / sizeof(old_extensions[0]); i++)
+                if (strlen( old_extensions[i] ) == len && !strncmp( p, old_extensions[i], len ))
+                {
+                    if (*legacy) strcat( legacy, " " );
+                    strncat( legacy, p, len );
+                    break;
+                }
+            p += len;
+            while (*p == ' ') p++;
+        }
+        LOG( "GL_EXTENSIONS for a 2.1 context: %zu of %zu characters, the extensions of games up to about 2004\n",
+             strlen( legacy ), strlen( (const char *)s ) );
+    }
+    pthread_mutex_unlock( &lock );
+    return legacy ? (const unsigned char *)legacy : s;
+}
+
 static void wrap_glBindFramebuffer( GLenum target, GLuint fbo )
 {
     if (!current) { p_glBindFramebuffer( target, fbo ); return; }
@@ -673,6 +727,7 @@ static const struct { const char *name; void *func; } gl_wrappers[] =
     { "glDrawBuffers", (void *)wrap_glDrawBuffers },
     { "glDrawBuffersARB", (void *)wrap_glDrawBuffers },
     { "glGetIntegerv", (void *)wrap_glGetIntegerv },
+    { "glGetString", (void *)wrap_glGetString },
 };
 
 /* --------------------------------------------------------------- contexts */
