@@ -983,6 +983,41 @@ static NSString* MakePrefix(NSString* bundle) {
       [fm removeItemAtPath:path error:nil];
       [fm copyItemAtPath:reg toPath:path error:nil];
     }
+  } else {
+    // The prefix's registry has to hold every key the app brings, whatever happened to it:
+    // a run whose server never read it (an early Mac build that looked for its files in the
+    // wrong place) saved its own registry over it, without the COM classes, and DirectSound
+    // then found no audio device. Keys it lacks are added; what the programs wrote stays.
+    NSString* mine = [prefix stringByAppendingPathComponent:@"system.reg"];
+    NSString* have = [NSString stringWithContentsOfFile:mine encoding:NSUTF8StringEncoding error:nil];
+    NSString* want = [NSString stringWithContentsOfFile:reg encoding:NSUTF8StringEncoding error:nil];
+    if (have && want) {
+      NSMutableSet<NSString*>* keys = [NSMutableSet new];
+      for (NSString* line in [have componentsSeparatedByString:@"\n"])
+        if ([line hasPrefix:@"["]) {
+          NSRange end = [line rangeOfString:@"]"];
+          if (end.location != NSNotFound) [keys addObject:[line substringToIndex:end.location + 1].lowercaseString];
+        }
+      NSMutableString* missing = [NSMutableString new];
+      NSUInteger added = 0;
+      BOOL copying = NO;
+      for (NSString* line in [want componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"["]) {
+          NSRange end = [line rangeOfString:@"]"];
+          copying = end.location != NSNotFound && ![keys containsObject:[line substringToIndex:end.location + 1].lowercaseString];
+          if (copying) {
+            [missing appendString:@"\n"];
+            added++;
+          }
+        }
+        if (copying) [missing appendFormat:@"%@\n", line];
+      }
+      if (added) {
+        NSString* merged = [[have hasSuffix:@"\n"] ? have : [have stringByAppendingString:@"\n"] stringByAppendingString:missing];
+        if ([merged writeToFile:mine atomically:YES encoding:NSUTF8StringEncoding error:nil])
+          printf("WinPad Wine: the prefix's registry lacked %lu key(s) the app brings; added\n", (unsigned long)added);
+      }
+    }
   }
   return prefix;
 }

@@ -79,7 +79,24 @@ echo "The x86 program ran in Wine in the Mac app (Mac Catalyst) with FEX's JIT"
 # also without an output device (Madeira's driver then keeps time by the clock); whether
 # the Mac's output unit took it is in the [ios_audio] lines.
 if [ -f "$res/i386-windows/tone.exe" ]; then
+    # A prefix whose registry lost the app's COM classes (as a user's did, saved by a run
+    # whose server never read it) gets them back: drop the audio device enumerator first.
+    python3 -I - "$mac_docs/prefix/system.reg" <<'PY'
+import sys
+path = sys.argv[1]
+out, drop = [], False
+for line in open(path, encoding="utf-8").read().split("\n"):
+    if line.startswith("["):
+        drop = "{BCDE0395" in line.upper()
+    if not drop:
+        out.append(line)
+text = "\n".join(out)
+assert "BCDE0395" not in text.upper(), "the enumerator is still in " + path
+open(path, "w", encoding="utf-8").write(text)
+PY
     run_mac tone -program tone
+    grep -qF "the prefix's registry lacked" "$mac_docs/wine.log" ||
+        { echo "the Mac app did not give the prefix's registry its COM classes back" >&2; exit 1; }
     grep -qF 'tone: played' "$mac_docs/wine.log" || { echo "the tone was not played in the Mac app" >&2; exit 1; }
     grep -F '[ios_audio]' "$mac_docs/wine.log" | head -20 || true
     if grep -qF 'Mac: the default output device' "$mac_docs/wine.log" &&
