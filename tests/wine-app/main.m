@@ -546,6 +546,68 @@ static void RequestExit(void) {
   });
 }
 
+// A Mac (Mac Catalyst, or the iPad app on a Mac): AppKit is in the process. UIKit has no API
+// for what follows, so the app reaches AppKit's classes through the runtime.
+static BOOL OnMac(void) { return NSProcessInfo.processInfo.isMacCatalystApp; }
+
+static id Send(id target, const char* selector) {
+  return target ? ((id (*)(id, SEL))objc_msgSend)(target, sel_registerName(selector)) : nil;
+}
+
+// The app's window goes full screen as the app starts, as a game console's screen; the
+// "macFullScreen" setting NO keeps a window. Tries again for a while: AppKit makes the window
+// after the scene shows. Returns YES when there is nothing more to do.
+static BOOL MacFullScreen(void) {
+  id setting = [NSUserDefaults.standardUserDefaults objectForKey:@"macFullScreen"];
+  if (!OnMac() || (setting && ![setting boolValue])) return YES;
+  NSArray* windows = Send(Send((id)NSClassFromString(@"NSApplication"), "sharedApplication"), "windows");
+  const SEL toggle = sel_registerName("toggleFullScreen:");
+  for (id window in windows) {
+    if (![window respondsToSelector:toggle] || ![window respondsToSelector:sel_registerName("styleMask")]) continue;
+    const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(window, sel_registerName("styleMask"));
+    const BOOL visible = ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isVisible"));
+    // NSWindowStyleMaskResizable (the app's own window, not an alert's), NSWindowStyleMaskFullScreen.
+    if (!visible || !(mask & (1 << 3))) continue;
+    if (!(mask & (1 << 14))) ((void (*)(id, SEL, id))objc_msgSend)(window, toggle, nil);
+    return YES;
+  }
+  return NO;
+}
+
+static void MacFullScreenSoon(int tries) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    if (!MacFullScreen() && tries > 1) MacFullScreenSoon(tries - 1);
+  });
+}
+
+// Wine runs once per process: on a Mac, ending the game opens the app again (a new instance,
+// through LaunchServices) with its library, then this one ends (THEN). Without AppKit's
+// workspace, or when it does not answer in 3 s, THEN all the same.
+static void MacRelaunch(void (^then)(void)) {
+  __block BOOL done = NO;
+  void (^finish)(void) = ^{
+    if (done) return;
+    done = YES;
+    then();
+  };
+  id workspace = Send((id)NSClassFromString(@"NSWorkspace"), "sharedWorkspace");
+  id config = Send((id)NSClassFromString(@"NSWorkspaceOpenConfiguration"), "configuration");
+  const SEL open = sel_registerName("openApplicationAtURL:configuration:completionHandler:");
+  if (!workspace || !config || ![workspace respondsToSelector:open]) {
+    finish();
+    return;
+  }
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setCreatesNewApplicationInstance:"), YES);
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setActivates:"), YES);
+  void (^opened)(id, NSError*) = ^(id app, NSError* error) {
+    printf("WinPad Wine: the app opens again with the library: %s\n",
+           error ? error.localizedDescription.UTF8String : "started");
+    dispatch_async(dispatch_get_main_queue(), finish);
+  };
+  ((void (*)(id, SEL, NSURL*, id, id))objc_msgSend)(workspace, open, NSBundle.mainBundle.bundleURL, config, opened);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), finish);
+}
+
 static void ReadPad(GCExtendedGamepad* pad) {
   static BOOL home_was;
   const BOOL home = pad.buttonHome.pressed;
@@ -1395,14 +1457,23 @@ static CFTimeInterval fps_shown;
   if (exit_alert) return;
   UIAlertController* ask = [UIAlertController
       alertControllerWithTitle:@"Ukončit hru?"
-                       message:@"Neuložený postup se ztratí. Aplikace se zavře a po dalším otevření ukáže "
-                               @"knihovnu her.\n\nNa ovladači: A ukončit, B zpět do hry."
+                       message:OnMac() ? @"Neuložený postup se ztratí. Aplikace se otevře znovu s knihovnou her.\n\n"
+                                         @"Klávesnice: Enter nebo ⌘⇧Esc ukončit, Esc zpět do hry.\n"
+                                         @"Na ovladači: A ukončit, B zpět do hry."
+                                       : @"Neuložený postup se ztratí. Aplikace se zavře a po dalším otevření ukáže "
+                                         @"knihovnu her.\n\nNa ovladači: A ukončit, B zpět do hry."
                 preferredStyle:UIAlertControllerStyleAlert];
   exit_now = ^{
     // The log ends as a finished run, not one that crashed (wine.log.crashed).
     printf("WinPad Wine: the player ended the game (Exit)\n%s, exit 0\n", FinishedMarker.UTF8String);
     fflush(stdout);
     exit_alert = nil;
+    if (OnMac()) {
+      MacRelaunch(^{
+        exit(0);
+      });
+      return;
+    }
     // To the home screen first, as when the player leaves the app, then gone: Wine cannot
     // start a second game in this process.
     UIApplication* app = UIApplication.sharedApplication;
@@ -1417,11 +1488,14 @@ static CFTimeInterval fps_shown;
                                         handler:^(UIAlertAction* action) {
                                           exit_alert = nil;
                                         }]];
-  [ask addAction:[UIAlertAction actionWithTitle:@"Ukončit hru"
-                                          style:UIAlertActionStyleDestructive
-                                        handler:^(UIAlertAction* action) {
-                                          exit_now();
-                                        }]];
+  UIAlertAction* end = [UIAlertAction actionWithTitle:@"Ukončit hru"
+                                                style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction* action) {
+                                                exit_now();
+                                              }];
+  [ask addAction:end];
+  // Enter on a keyboard ends the game, Esc (the cancel action) goes back to it.
+  ask.preferredAction = end;
   exit_alert = ask;
   UIViewController* top = self;
   while (top.presentedViewController) top = top.presentedViewController;
@@ -1433,6 +1507,22 @@ static CFTimeInterval fps_shown;
 // every key the game is played with. The program's screen takes them all and does nothing.
 - (BOOL)canBecomeFirstResponder {
   return YES;
+}
+
+// ⌘⇧Esc ends the game (asks first; pressed again it ends it), as the controller's Home button.
+- (NSArray<UIKeyCommand*>*)keyCommands {
+  UIKeyCommand* end = [UIKeyCommand commandWithTitle:@"Ukončit hru"
+                                               image:nil
+                                              action:@selector(endGameKey:)
+                                               input:UIKeyInputEscape
+                                       modifierFlags:UIKeyModifierCommand | UIKeyModifierShift
+                                        propertyList:nil];
+  end.wantsPriorityOverSystemBehavior = YES;
+  return @[ end ];
+}
+
+- (void)endGameKey:(UIKeyCommand*)command {
+  RequestExit();
 }
 
 static BOOL AllKeys(NSSet<UIPress*>* presses) {
@@ -1845,6 +1935,7 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
 @implementation WineSceneDelegate
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
+  MacFullScreenSoon(10);
   if (![ProgramName() isEqualToString:@"library"]) {
     self.window.rootViewController = [WineViewController new];
     [self.window makeKeyAndVisible];
