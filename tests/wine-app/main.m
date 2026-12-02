@@ -1021,6 +1021,16 @@ static NSString* WindowsDir(NSString* path) {
 // The DirectX DLLs from Microsoft MakePrefix linked in place of Wine's (d3dx9_30...).
 static NSArray<NSString*>* directx_native;
 
+// What MakePrefix did to the registry: it runs before stdout goes to wine.log, so runWine
+// prints these there afterwards.
+static NSMutableArray<NSString*>* prefix_notes;
+
+static void PrefixNote(NSString* note) {
+  if (!prefix_notes) prefix_notes = [NSMutableArray new];
+  [prefix_notes addObject:note];
+  printf("%s\n", note.UTF8String);
+}
+
 static NSString* MakePrefix(NSString* bundle) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSString* prefix = DocumentsPath(@"prefix");
@@ -1057,7 +1067,7 @@ static NSString* MakePrefix(NSString* bundle) {
   NSString* brought = [prefix stringByAppendingPathComponent:@"system.reg.app"];
   if (![fm fileExistsAtPath:[prefix stringByAppendingPathComponent:@"system.reg"]] ||
       ![fm contentsEqualAtPath:reg andPath:brought]) {
-    if ([fm fileExistsAtPath:brought]) printf("WinPad Wine: the app brings a new system.reg; HKEY_LOCAL_MACHINE starts anew\n");
+    if ([fm fileExistsAtPath:brought]) PrefixNote(@"WinPad Wine: the app brings a new system.reg; HKEY_LOCAL_MACHINE starts anew");
     for (NSString* path in @[ [prefix stringByAppendingPathComponent:@"system.reg"], brought ]) {
       [fm removeItemAtPath:path error:nil];
       [fm copyItemAtPath:reg toPath:path error:nil];
@@ -1094,7 +1104,7 @@ static NSString* MakePrefix(NSString* bundle) {
       if (added) {
         NSString* merged = [[have hasSuffix:@"\n"] ? have : [have stringByAppendingString:@"\n"] stringByAppendingString:missing];
         if ([merged writeToFile:mine atomically:YES encoding:NSUTF8StringEncoding error:nil])
-          printf("WinPad Wine: the prefix's registry lacked %lu key(s) the app brings; added\n", (unsigned long)added);
+          PrefixNote([NSString stringWithFormat:@"WinPad Wine: the prefix's registry lacked %lu key(s) the app brings; added", (unsigned long)added]);
       }
     }
   }
@@ -1765,6 +1775,8 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
   setvbuf(stdout, NULL, _IONBF, 0);
   setvbuf(stderr, NULL, _IONBF, 0);
   StartLogClock();
+  for (NSString* note in prefix_notes) printf("%s\n", note.UTF8String);
+  [prefix_notes removeAllObjects];
 
   // The same environment as CI's NoJIT run of the program
   // (tests/wine-loader/run-host.sh): the AOT image only holds the x86 code
