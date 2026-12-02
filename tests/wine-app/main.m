@@ -71,6 +71,9 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <errno.h>
 
 int winehost_main(int argc, char* argv[]);
 void winehost_post_key(unsigned short vk, int down);
@@ -662,6 +665,82 @@ static void RequestExit(void) {
   });
 }
 
+// A Mac (Mac Catalyst, or the iPad app on a Mac): AppKit is in the process. UIKit has no API
+// for what follows, so the app reaches AppKit's classes through the runtime.
+static BOOL OnMac(void) { return NSProcessInfo.processInfo.isMacCatalystApp; }
+
+static id Send(id target, const char* selector) {
+  return target ? ((id (*)(id, SEL))objc_msgSend)(target, sel_registerName(selector)) : nil;
+}
+
+// The app's window goes full screen as the app starts, as a game console's screen; the
+// "macFullScreen" setting NO keeps a window. Tries again for a while: AppKit makes the window
+// after the scene shows. Returns YES when there is nothing more to do.
+static BOOL MacFullScreen(void) {
+  id setting = [NSUserDefaults.standardUserDefaults objectForKey:@"macFullScreen"];
+  if (!OnMac() || (setting && ![setting boolValue])) return YES;
+  id app = Send((id)NSClassFromString(@"NSApplication"), "sharedApplication");
+  // Only while the app is the active one (under Xcode it may still be Xcode): AppKit then starts
+  // the transition without UIKit's freeze, and its end thaws what was never frozen.
+  if (!app || !((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("isActive"))) return NO;
+  NSArray* windows = Send(app, "windows");
+  const SEL toggle = sel_registerName("toggleFullScreen:");
+  for (id window in windows) {
+    if (![window respondsToSelector:toggle] || ![window respondsToSelector:sel_registerName("styleMask")]) continue;
+    const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(window, sel_registerName("styleMask"));
+    const BOOL visible = ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isVisible")) &&
+                         ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) &&
+                         !((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("inLiveResize"));
+    // NSWindowStyleMaskResizable (the app's own window, not an alert's), NSWindowStyleMaskFullScreen.
+    if (!visible || !(mask & (1 << 3))) continue;
+    if (!(mask & (1 << 14))) ((void (*)(id, SEL, id))objc_msgSend)(window, toggle, nil);
+    return YES;
+  }
+  return NO;
+}
+
+// Only once the window has opened and is the key window: toggled while it still opens,
+// UIKit's scene ends with "Unbalanced state change freezing/thawing!".
+static BOOL mac_full_done, mac_full_pending;
+
+static void MacFullScreenSoon(int tries, int64_t delay_ms) {
+  if (mac_full_done || mac_full_pending) return;
+  mac_full_pending = YES;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    mac_full_pending = NO;
+    if (MacFullScreen()) mac_full_done = YES;
+    else if (tries > 1) MacFullScreenSoon(tries - 1, 500);
+  });
+}
+
+// Wine runs once per process: on a Mac, ending the game opens the app again (a new instance,
+// through LaunchServices) with its library, then this one ends (THEN). Without AppKit's
+// workspace, or when it does not answer in 3 s, THEN all the same.
+static void MacRelaunch(void (^then)(void)) {
+  __block BOOL done = NO;
+  void (^finish)(void) = ^{
+    if (done) return;
+    done = YES;
+    then();
+  };
+  id workspace = Send((id)NSClassFromString(@"NSWorkspace"), "sharedWorkspace");
+  id config = Send((id)NSClassFromString(@"NSWorkspaceOpenConfiguration"), "configuration");
+  const SEL open = sel_registerName("openApplicationAtURL:configuration:completionHandler:");
+  if (!workspace || !config || ![workspace respondsToSelector:open]) {
+    finish();
+    return;
+  }
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setCreatesNewApplicationInstance:"), YES);
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setActivates:"), YES);
+  void (^opened)(id, NSError*) = ^(id app, NSError* error) {
+    printf("WinPad Wine: the app opens again with the library: %s\n",
+           error ? error.localizedDescription.UTF8String : "started");
+    dispatch_async(dispatch_get_main_queue(), finish);
+  };
+  ((void (*)(id, SEL, NSURL*, id, id))objc_msgSend)(workspace, open, NSBundle.mainBundle.bundleURL, config, opened);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), finish);
+}
+
 static void ReadPad(GCExtendedGamepad* pad) {
   static BOOL home_was;
   const BOOL home = pad.buttonHome.pressed;
@@ -1196,6 +1275,41 @@ static NSString* MakePrefix(NSString* bundle, BOOL x64) {
       [fm removeItemAtPath:path error:nil];
       [fm copyItemAtPath:reg toPath:path error:nil];
     }
+  } else {
+    // The prefix's registry has to hold every key the app brings, whatever happened to it:
+    // a run whose server never read it (an early Mac build that looked for its files in the
+    // wrong place) saved its own registry over it, without the COM classes, and DirectSound
+    // then found no audio device. Keys it lacks are added; what the programs wrote stays.
+    NSString* mine = [prefix stringByAppendingPathComponent:@"system.reg"];
+    NSString* have = [NSString stringWithContentsOfFile:mine encoding:NSUTF8StringEncoding error:nil];
+    NSString* want = [NSString stringWithContentsOfFile:reg encoding:NSUTF8StringEncoding error:nil];
+    if (have && want) {
+      NSMutableSet<NSString*>* keys = [NSMutableSet new];
+      for (NSString* line in [have componentsSeparatedByString:@"\n"])
+        if ([line hasPrefix:@"["]) {
+          NSRange end = [line rangeOfString:@"]"];
+          if (end.location != NSNotFound) [keys addObject:[line substringToIndex:end.location + 1].lowercaseString];
+        }
+      NSMutableString* missing = [NSMutableString new];
+      NSUInteger added = 0;
+      BOOL copying = NO;
+      for (NSString* line in [want componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"["]) {
+          NSRange end = [line rangeOfString:@"]"];
+          copying = end.location != NSNotFound && ![keys containsObject:[line substringToIndex:end.location + 1].lowercaseString];
+          if (copying) {
+            [missing appendString:@"\n"];
+            added++;
+          }
+        }
+        if (copying) [missing appendFormat:@"%@\n", line];
+      }
+      if (added) {
+        NSString* merged = [[have hasSuffix:@"\n"] ? have : [have stringByAppendingString:@"\n"] stringByAppendingString:missing];
+        if ([merged writeToFile:mine atomically:YES encoding:NSUTF8StringEncoding error:nil])
+          printf("WinPad Wine: the prefix's registry lacked %lu key(s) the app brings; added\n", (unsigned long)added);
+      }
+    }
   }
   return prefix;
 }
@@ -1655,8 +1769,11 @@ static CFTimeInterval fps_shown;
   if (exit_alert) return;
   UIAlertController* ask = [UIAlertController
       alertControllerWithTitle:@"Ukončit hru?"
-                       message:@"Neuložený postup se ztratí. Aplikace se zavře a po dalším otevření ukáže "
-                               @"knihovnu her.\n\nNa ovladači: A ukončit, B zpět do hry."
+                       message:OnMac() ? @"Neuložený postup se ztratí. Aplikace se otevře znovu s knihovnou her.\n\n"
+                                         @"Klávesnice: Enter nebo ⌘⇧Esc ukončit, Esc zpět do hry.\n"
+                                         @"Na ovladači: A ukončit, B zpět do hry."
+                                       : @"Neuložený postup se ztratí. Aplikace se zavře a po dalším otevření ukáže "
+                                         @"knihovnu her.\n\nNa ovladači: A ukončit, B zpět do hry."
                 preferredStyle:UIAlertControllerStyleAlert];
   exit_now = ^{
     // The log ends as a finished run, not one that crashed (wine.log.crashed).
@@ -1664,6 +1781,12 @@ static CFTimeInterval fps_shown;
     printf("WinPad Wine: the player ended the game (Exit)\n%s, exit 0\n", FinishedMarker.UTF8String);
     fflush(stdout);
     exit_alert = nil;
+    if (OnMac()) {
+      MacRelaunch(^{
+        exit(0);
+      });
+      return;
+    }
     // To the home screen first, as when the player leaves the app, then gone: Wine cannot
     // start a second game in this process.
     UIApplication* app = UIApplication.sharedApplication;
@@ -1678,20 +1801,69 @@ static CFTimeInterval fps_shown;
                                         handler:^(UIAlertAction* action) {
                                           exit_alert = nil;
                                         }]];
-  [ask addAction:[UIAlertAction actionWithTitle:@"Ukončit hru"
-                                          style:UIAlertActionStyleDestructive
-                                        handler:^(UIAlertAction* action) {
-                                          exit_now();
-                                        }]];
+  UIAlertAction* end = [UIAlertAction actionWithTitle:@"Ukončit hru"
+                                                style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction* action) {
+                                                exit_now();
+                                              }];
+  [ask addAction:end];
+  // Enter on a keyboard ends the game, Esc (the cancel action) goes back to it.
+  ask.preferredAction = end;
   exit_alert = ask;
   UIViewController* top = self;
   while (top.presentedViewController) top = top.presentedViewController;
   [top presentViewController:ask animated:YES completion:nil];
 }
 
+// The keyboard reaches the program through GameController (HardwareKeyboard). UIKit gets
+// the same keys too: one that no responder takes, a Mac answers with its alert sound, on
+// every key the game is played with. The program's screen takes them all and does nothing.
+- (BOOL)canBecomeFirstResponder {
+  return YES;
+}
+
+// ⌘⇧Esc ends the game (asks first; pressed again it ends it), as the controller's Home button.
+- (NSArray<UIKeyCommand*>*)keyCommands {
+  UIKeyCommand* end = [UIKeyCommand commandWithTitle:@"Ukončit hru"
+                                               image:nil
+                                              action:@selector(endGameKey:)
+                                               input:UIKeyInputEscape
+                                       modifierFlags:UIKeyModifierCommand | UIKeyModifierShift
+                                        propertyList:nil];
+  end.wantsPriorityOverSystemBehavior = YES;
+  return @[ end ];
+}
+
+- (void)endGameKey:(UIKeyCommand*)command {
+  RequestExit();
+}
+
+static BOOL AllKeys(NSSet<UIPress*>* presses) {
+  for (UIPress* press in presses)
+    if (!press.key) return NO;
+  return presses.count > 0;
+}
+
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesBegan:presses withEvent:event];
+}
+
+- (void)pressesChanged:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesChanged:presses withEvent:event];
+}
+
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesEnded:presses withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+  if (!AllKeys(presses)) [super pressesCancelled:presses withEvent:event];
+}
+
 // The touch controller goes on the window, so the controllers start once it shows.
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
+  [self becomeFirstResponder];
   static BOOL started;
   if (started || !([self.program isEqualToString:@"game"] || gamepad_test)) return;
   started = YES;
@@ -2111,6 +2283,22 @@ static CFTimeInterval fps_shown;
 @end
 
 @implementation WineSceneDelegate
+// A Mac: full screen a second after the window first became active (MacFullScreenSoon).
+- (void)sceneDidBecomeActive:(UIScene*)scene {
+  // Started from Xcode or in the background, the app becomes the active one only later: then.
+  static BOOL observing;
+  if (!observing && OnMac()) {
+    observing = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:@"NSApplicationDidBecomeActiveNotification"
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification* note) {
+                                                  MacFullScreenSoon(10, 500);
+                                                }];
+  }
+  MacFullScreenSoon(10, 1000);
+}
+
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
   WinPadLogLaunch(@"scene");
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
@@ -2244,6 +2432,58 @@ static CFTimeInterval fps_shown;
   return config;
 }
 @end
+
+// A Mac: Madeira's ntdll holds back 0x7200000000-0x73ffff0000 for the 32-bit guest (IOS_CAGE_BASE,
+// virtual_ios.c) with a fixed mapping, which replaces whatever is there. On an iPad nothing is;
+// macOS's malloc puts its 128 MB regions in that range too, and the app then died with SIGBUS in
+// malloc (read_nls_file) or CoreText on a page Wine had made inaccessible. So on a Mac:
+// - the app takes what is free of that range for itself first, before malloc gets there;
+// - the holdback's mmap (the app's mmap below, which the static Wine libraries link to) takes
+//   the range only when nothing else is in it, else it fails, which Madeira takes as no
+//   holdback (as it is written to), and malloc's memory stays as it is.
+#define WINPAD_CAGE_BASE 0x7200000000ULL
+#define WINPAD_CAGE_SIZE 0x200000000ULL
+#define WINPAD_CAGE_CHUNK (128ULL << 20)
+#define WINPAD_CAGE_HOLDBACK 0x1ffff0000ULL  // IOS_CAGE_REAL_SIZE
+static int on_mac_cage, cage_taken, cage_busy;
+static unsigned char cage_mine[WINPAD_CAGE_SIZE / WINPAD_CAGE_CHUNK];
+
+__attribute__((constructor)) static void TakeWineCage(void) {
+  if (!NSProcessInfo.processInfo.isMacCatalystApp) return;
+  on_mac_cage = 1;
+  for (unsigned i = 0; i < sizeof(cage_mine); i++) {
+    vm_address_t address = (vm_address_t)(WINPAD_CAGE_BASE + i * WINPAD_CAGE_CHUNK);
+    if (vm_allocate(mach_task_self(), &address, WINPAD_CAGE_CHUNK, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+      vm_protect(mach_task_self(), address, WINPAD_CAGE_CHUNK, TRUE, VM_PROT_NONE);
+      cage_mine[i] = 1;
+      cage_taken++;
+    } else {
+      cage_busy++;
+    }
+  }
+}
+
+extern void* __mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset);
+
+void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+  if (on_mac_cage && (flags & MAP_FIXED) && (uintptr_t)addr == WINPAD_CAGE_BASE && len == WINPAD_CAGE_HOLDBACK) {
+    for (unsigned i = 0; i < sizeof(cage_mine); i++)
+      if (cage_mine[i]) {
+        vm_deallocate(mach_task_self(), (vm_address_t)(WINPAD_CAGE_BASE + i * WINPAD_CAGE_CHUNK), WINPAD_CAGE_CHUNK);
+        cage_mine[i] = 0;
+      }
+    vm_address_t address = (vm_address_t)WINPAD_CAGE_BASE;
+    const BOOL free_range = vm_allocate(mach_task_self(), &address, len, VM_FLAGS_FIXED) == KERN_SUCCESS;
+    if (free_range) vm_protect(mach_task_self(), address, len, TRUE, (vm_prot_t)prot);
+    dprintf(2, "WinPad Wine: Mac: Wine's guest range at 0x%llx: the app had %d of %d parts before malloc; %s\n",
+            WINPAD_CAGE_BASE, cage_taken, cage_taken + cage_busy,
+            free_range ? "held back for Wine" : "something else is in it, so Wine runs without the holdback");
+    if (free_range) return (void*)address;
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  return __mmap(addr, len, prot, flags, fd, offset);
+}
 
 int main(int argc, char* argv[]) {
   app_started = CFAbsoluteTimeGetCurrent();

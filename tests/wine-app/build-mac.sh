@@ -75,6 +75,42 @@ for expect in 'Hello from x86' 'Mac Catalyst: the program runs with FEX' 'wineho
     grep -qF "$expect" "$mac_docs/wine.log" || { echo "missing in the Mac app's log (hello): $expect" >&2; exit 1; }
 done
 echo "The x86 program ran in Wine in the Mac app (Mac Catalyst) with FEX's JIT"
+# Sound: one second of a tone through winmm (tests/wine-i386/tone.c). Its buffer is played
+# also without an output device (Madeira's driver then keeps time by the clock); whether
+# the Mac's output unit took it is in the [ios_audio] lines.
+if [ -f "$res/i386-windows/tone.exe" ]; then
+    # A prefix whose registry lost the app's COM classes (as a user's did, saved by a run
+    # whose server never read it) gets them back: drop the audio device enumerator first.
+    python3 -I - "$mac_docs/prefix/system.reg" <<'PY'
+import sys
+path = sys.argv[1]
+out, drop = [], False
+for line in open(path, encoding="utf-8").read().split("\n"):
+    if line.startswith("["):
+        drop = "{BCDE0395" in line.upper()
+    if not drop:
+        out.append(line)
+text = "\n".join(out)
+assert "BCDE0395" not in text.upper(), "the enumerator is still in " + path
+# A game's own key under Software\Wow6432Node, as the library writes NFSU2's: from then on a
+# 32-bit program's classes go through the Software\Wow6432Node\Classes link.
+text = text.rstrip("\n") + "\n\n[Software\\\\Wow6432Node\\\\WinPad Test] 1729468800\n\"Game\"=dword:00000001\n"
+open(path, "w", encoding="utf-8").write(text)
+PY
+    run_mac tone -program tone
+    grep -qF "the prefix's registry lacked" "$mac_docs/wine.log" ||
+        { echo "the Mac app did not give the prefix's registry its COM classes back" >&2; exit 1; }
+    ! grep -q "not registered" "$mac_docs/wine.log" ||
+        { grep "not registered" "$mac_docs/wine.log" >&2; echo "a COM class was not found in the Mac app" >&2; exit 1; }
+    grep -qF 'tone: played' "$mac_docs/wine.log" || { echo "the tone was not played in the Mac app" >&2; exit 1; }
+    grep -F '[ios_audio]' "$mac_docs/wine.log" | head -20 || true
+    if grep -qF 'Mac: the default output device' "$mac_docs/wine.log" &&
+        grep -qF 'ENDPOINT ready' "$mac_docs/wine.log" && ! grep -q 'null-mode' "$mac_docs/wine.log"; then
+        echo "The tone went to the Mac's default output device"
+    else
+        echo "::warning::the tone did not reach a Mac output device on this CI Mac (see the [ios_audio] lines)"
+    fi
+fi
 if [ -n "$d3d9" ]; then
     run_mac d3d11 -program d3d11-triangle
     if grep -qF '[clock]' "$mac_docs/wine.log" && ! grep -q '\[clock\] [0-9]* s, 0 frames' "$mac_docs/wine.log"; then

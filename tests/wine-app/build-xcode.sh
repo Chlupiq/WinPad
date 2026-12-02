@@ -186,8 +186,9 @@ sh "$here/fetch-mspack.sh" "$proj/mspack"
             echo '    run:'
             echo '      config: Debug'
             # The JIT programs run under Xcode's debugger, which would stop on
-            # every signal Wine uses (thread suspend, faults it handles).
-            case ${s#*:} in d3d9-cube|d3d1?-triangle|gl-triangle|game)
+            # every signal Wine uses (thread suspend, faults it handles). The library
+            # starts games with the JIT too (a Mac).
+            case ${s#*:} in ""|d3d9-cube|d3d1?-triangle|gl-triangle|game)
                 echo '      customLLDBInit: $(SRCROOT)/lldbinit' ;;
             esac
             [ -z "${s#*:}" ] || {
