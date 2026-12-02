@@ -63,6 +63,9 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <errno.h>
 
 int winehost_main(int argc, char* argv[]);
 void winehost_post_key(unsigned short vk, int down);
@@ -2070,6 +2073,58 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
   return config;
 }
 @end
+
+// A Mac: Madeira's ntdll holds back 0x7200000000-0x73ffff0000 for the 32-bit guest (IOS_CAGE_BASE,
+// virtual_ios.c) with a fixed mapping, which replaces whatever is there. On an iPad nothing is;
+// macOS's malloc puts its 128 MB regions in that range too, and the app then died with SIGBUS in
+// malloc (read_nls_file) or CoreText on a page Wine had made inaccessible. So on a Mac:
+// - the app takes what is free of that range for itself first, before malloc gets there;
+// - the holdback's mmap (the app's mmap below, which the static Wine libraries link to) takes
+//   the range only when nothing else is in it, else it fails, which Madeira takes as no
+//   holdback (as it is written to), and malloc's memory stays as it is.
+#define WINPAD_CAGE_BASE 0x7200000000ULL
+#define WINPAD_CAGE_SIZE 0x200000000ULL
+#define WINPAD_CAGE_CHUNK (128ULL << 20)
+#define WINPAD_CAGE_HOLDBACK 0x1ffff0000ULL  // IOS_CAGE_REAL_SIZE
+static int on_mac_cage, cage_taken, cage_busy;
+static unsigned char cage_mine[WINPAD_CAGE_SIZE / WINPAD_CAGE_CHUNK];
+
+__attribute__((constructor)) static void TakeWineCage(void) {
+  if (!NSProcessInfo.processInfo.isMacCatalystApp) return;
+  on_mac_cage = 1;
+  for (unsigned i = 0; i < sizeof(cage_mine); i++) {
+    vm_address_t address = (vm_address_t)(WINPAD_CAGE_BASE + i * WINPAD_CAGE_CHUNK);
+    if (vm_allocate(mach_task_self(), &address, WINPAD_CAGE_CHUNK, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+      vm_protect(mach_task_self(), address, WINPAD_CAGE_CHUNK, TRUE, VM_PROT_NONE);
+      cage_mine[i] = 1;
+      cage_taken++;
+    } else {
+      cage_busy++;
+    }
+  }
+}
+
+extern void* __mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset);
+
+void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+  if (on_mac_cage && (flags & MAP_FIXED) && (uintptr_t)addr == WINPAD_CAGE_BASE && len == WINPAD_CAGE_HOLDBACK) {
+    for (unsigned i = 0; i < sizeof(cage_mine); i++)
+      if (cage_mine[i]) {
+        vm_deallocate(mach_task_self(), (vm_address_t)(WINPAD_CAGE_BASE + i * WINPAD_CAGE_CHUNK), WINPAD_CAGE_CHUNK);
+        cage_mine[i] = 0;
+      }
+    vm_address_t address = (vm_address_t)WINPAD_CAGE_BASE;
+    const BOOL free_range = vm_allocate(mach_task_self(), &address, len, VM_FLAGS_FIXED) == KERN_SUCCESS;
+    if (free_range) vm_protect(mach_task_self(), address, len, TRUE, (vm_prot_t)prot);
+    dprintf(2, "WinPad Wine: Mac: Wine's guest range at 0x%llx: the app had %d of %d parts before malloc; %s\n",
+            WINPAD_CAGE_BASE, cage_taken, cage_taken + cage_busy,
+            free_range ? "held back for Wine" : "something else is in it, so Wine runs without the holdback");
+    if (free_range) return (void*)address;
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  return __mmap(addr, len, prot, flags, fd, offset);
+}
 
 int main(int argc, char* argv[]) {
   app_started = CFAbsoluteTimeGetCurrent();
