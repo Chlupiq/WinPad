@@ -171,6 +171,12 @@ static NSString* ProgramName(void) {
 
 // Shows the newest frame of the program's window (winehost_frame_hook).
 static UIImageView* frame_view;
+// A game that draws its window with GDI or OpenGL (no Metal layer): once that window is as
+// large as a game's screen, 640x480 or more, its picture takes the whole screen as a Metal
+// layer does, the log hidden (viewDidLayoutSubviews). A launcher or a settings dialog is
+// smaller and stays above the log.
+static BOOL frame_fill;
+static BOOL metal_fill;
 
 static void ShowFrame(void* hwnd, int width, int height, int stride, const void* bits) {
   (void)hwnd;
@@ -197,13 +203,19 @@ static void ShowFrame(void* hwnd, int width, int height, int stride, const void*
           ClickTest();
         });
       frame_view.image = image;
+      if (metal_fill && !frame_fill && width >= 640 && height >= 480) {
+        frame_fill = YES;
+        UIViewController* root = frame_view.window.rootViewController;
+        [root.view setNeedsLayout];
+        [root setNeedsStatusBarAppearanceUpdate];
+        [root setNeedsUpdateOfHomeIndicatorAutoHidden];
+      }
     });
 }
 
 // The view DXMT's Metal layers go on (host/metal-display.m looks this up):
 // 640 wide at most for the cube, as large as fits for a game.
 static UIView* metal_view;
-static BOOL metal_fill;
 // A game's picture: where its Metal layer goes (game_rect, set by the layout)
 // and whether it has one yet.
 static CGRect game_rect;
@@ -1944,6 +1956,17 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
     [self placeFps];
     return;
   }
+  if (self.status && frame_fill) {
+    // A game's GDI or OpenGL window as its screen: the whole screen, in its own shape.
+    const UIEdgeInsets safe = self.view.safeAreaInsets;
+    game_rect = picture_avoids_cutout ? UIEdgeInsetsInsetRect(b, UIEdgeInsetsMake(0, safe.left, 0, safe.right)) : b;
+    self.view.backgroundColor = UIColor.blackColor;
+    self.status.hidden = YES;
+    self.text.hidden = YES;
+    frame_view.frame = game_rect;
+    [self placeFps];
+    return;
+  }
   if (self.status) {
     // The game's picture as large as fits at 4:3 above a few lines of the log.
     const CGFloat top = self.view.safeAreaInsets.top + 8;
@@ -2007,11 +2030,11 @@ static BOOL AllKeys(NSSet<UIPress*>* presses) {
 }
 
 - (BOOL)prefersStatusBarHidden {
-  return game_has_layer;
+  return game_has_layer || frame_fill;
 }
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
-  return game_has_layer;
+  return game_has_layer || frame_fill;
 }
 
 - (void)showLog {
